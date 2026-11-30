@@ -6,7 +6,7 @@ face-geometry experiment:
 
 1. Inpainting constrained with FaceID PlusV2.
 2. Direct face replacement with SimSwap.
-3. 3D source-landmark transfer processed as depth, Canny, and lineart.
+3. An RGB face geometry transfer used as img2img input and to derive maps.
 
 Conceptual graph
 ----------------
@@ -19,9 +19,9 @@ Source image (base)  ------------------->
 Target image --------------------------> FaceSwap -> Output image
 Identity image ------------------------> FaceSwap.source()
 
-Target image -------------------------> FaceGeometryMap -> Processor map
-Source image -------------------------> FaceGeometryMap.source()       |
-Original target + prompt + identity ----------------------------------------> Img2Img
+Target image -----------> MediaPipeFaceReprojection ------> RGB composite -------> Img2Img
+Source image -----------> MediaPipeFaceReprojection.source()     |                    ^
+                                                    +---> ImgAuxMap -----+
 
 How to run
 ----------
@@ -41,7 +41,7 @@ from pathlib import Path
 from morphalo.dag import DAG
 from morphalo.nodes import (FaceIdEmbedImage, FileImage, Img2Img, Inpaint,
                             Prompt)
-from morphalo.nodes.preprocess import FaceGeometryMap
+from morphalo.nodes.preprocess import MediaPipeFaceReprojection, ImgAuxMap
 from morphalo.nodes.process import FaceSwap
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -206,7 +206,7 @@ with DAG(
 
 
 # -----------------------------------------------------------------------------
-# FaceGeometryMap (depth, Canny, and lineart comparison)
+# MediaPipeFaceReprojection with shared RGB input for depth, Canny, and lineart
 # -----------------------------------------------------------------------------
 with DAG(
     name='face_geometry_maps',
@@ -223,68 +223,36 @@ with DAG(
         path='~/images/face_x',
     )
 
-    depth_transfer = FaceGeometryMap(
-        name='depth_map',
+    geometry = MediaPipeFaceReprojection(
+        name='face_geometry',
         spec={
             'model': {
-                'device': 'cpu',
-                'face_landmarker_task': (
-                    '~/models/mediapipe/face_landmarker.task'
-                ),
+                'face_landmarker_task': '~/models/mediapipe/face_landmarker.task',
             },
-            'params': {
-                'processor': 'depth_midas',
-                'detail_gain': 0.0,
-                'processor_device': 'cuda',
-                'processor_params': {
-                    'detect_resolution': 1024,
-                    'image_resolution': 1024,
-                },
-            },
+            'debug': {'save_debug': True},
         },
     )
 
-    canny_transfer = FaceGeometryMap(
+    map_spec = {
+        'detect_resolution': 1024,
+        'image_resolution': 1024,
+        'pad_to_multiple_of': 1,
+    }
+    depth_transfer = ImgAuxMap(
+        name='depth_map',
+        spec={**map_spec, 'processor': 'depth_midas'},
+    )
+    canny_transfer = ImgAuxMap(
         name='canny_map',
         spec={
-            'model': {
-                'device': 'cpu',
-                'face_landmarker_task': (
-                    '~/models/mediapipe/face_landmarker.task'
-                ),
-            },
-            'params': {
-                'processor': 'canny',
-                'detail_gain': 1.75,
-                'processor_params': {
-                    'low_threshold': 30,
-                    'high_threshold': 100,
-                    'detect_resolution': 1024,
-                    'image_resolution': 1024,
-                },
-            },
+            **map_spec,
+            'processor': 'canny',
+            'params': {'low_threshold': 30, 'high_threshold': 100},
         },
     )
-
-    lineart_transfer = FaceGeometryMap(
+    lineart_transfer = ImgAuxMap(
         name='lineart_map',
-        spec={
-            'model': {
-                'device': 'cpu',
-                'face_landmarker_task': (
-                    '~/models/mediapipe/face_landmarker.task'
-                ),
-            },
-            'params': {
-                'processor': 'lineart_realistic',
-                'detail_gain': 1.25,
-                'processor_device': 'cuda',
-                'processor_params': {
-                    'detect_resolution': 1024,
-                    'image_resolution': 1024,
-                },
-            },
-        },
+        spec={**map_spec, 'processor': 'lineart_realistic'},
     )
 
     comparison_prompt = Prompt(
@@ -363,17 +331,12 @@ with DAG(
         },
     )
 
-    target >> depth_transfer
-    source >> depth_transfer.source()
-    target >> canny_transfer
-    source >> canny_transfer.source()
-    target >> lineart_transfer
-    source >> lineart_transfer.source()
+    target >> geometry
+    source >> geometry.source()
+    geometry >> [depth_transfer, canny_transfer, lineart_transfer]
 
-    # Keep every generation input identical except for map and ControlNet.
-    target >> depth_out
-    target >> canny_out
-    target >> lineart_out
+    # Use the same RGB composite as the init image for all three branches.
+    geometry >> [depth_out, canny_out, lineart_out]
     comparison_prompt >> depth_out.prompt()
     comparison_prompt >> canny_out.prompt()
     comparison_prompt >> lineart_out.prompt()

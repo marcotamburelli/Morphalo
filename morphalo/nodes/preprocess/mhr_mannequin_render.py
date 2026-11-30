@@ -338,7 +338,7 @@ def _person_bbox(
 
 
 @dataclass
-class BodyGeometryMap(CudaPostRunMixin, NodeRef):
+class MHRMannequinRender(CudaPostRunMixin, NodeRef):
     """
     Render a full-frame MHR mannequin for compositing or image conditioning.
 

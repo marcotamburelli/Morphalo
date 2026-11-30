@@ -7,8 +7,8 @@ proportions estimated from reference photos of another person.
 
 Conceptual graph
 ----------------
-Target image -----> BodyGeometryMap (target_body) -> RGBA PNG
-Target image -----> BodyGeometryMap (transferred_body) -> RGBA PNG
+Target image -----> MHRMannequinRender (target_body) -> RGBA PNG
+Target image -----> MHRMannequinRender (transferred_body) -> RGBA PNG
 Reference views --> transferred_body.source()
 
 How to run
@@ -49,7 +49,7 @@ from pathlib import Path
 
 from morphalo.dag import DAG
 from morphalo.nodes import FileImage
-from morphalo.nodes.preprocess import BodyGeometryMap
+from morphalo.nodes.preprocess import MHRMannequinRender
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -78,13 +78,13 @@ with DAG(
     target = FileImage(name='target', path=TARGET_IMG)
     references = FileImage(name='references', path=SOURCE_VIEWS)
 
-    target_body = BodyGeometryMap(
+    target_body = MHRMannequinRender(
         name='target_body',
         spec=BODY_SPEC,
     )
     target >> target_body
 
-    transferred_body = BodyGeometryMap(
+    transferred_body = MHRMannequinRender(
         name='transferred_body',
         spec={
             **BODY_SPEC,

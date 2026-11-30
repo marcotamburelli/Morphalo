@@ -18,13 +18,22 @@ from morphalo.nodes.common.config_resolve import SpecInput, resolve_spec
 from morphalo.nodes.common.cuda_stat import cuda_mem_stats, cuda_prerun, cuda_sync
 from morphalo.nodes.common.device import is_cuda_device
 from morphalo.nodes.common.io import write_json_sidecar
-from morphalo.nodes.preprocess.utils.face_reconstruction_geometry import (
-    AlignedFace, align_reconstruction_face, compose_reconstructed_face,
-    reconstruction_to_image, render_reconstruction,
-    transfer_reconstruction_parameters,
+from morphalo.nodes.preprocess.utils.face_color import apply_skin_chroma, estimate_skin_chroma
+from morphalo.nodes.preprocess.utils.face_compositing import (
+    load_face_occlusion, read_occlusion_threshold,
 )
-from morphalo.nodes.sdxl_resolve import resolve_image_paths, resolve_single_image_path
+from morphalo.nodes.preprocess.utils.tddfa_geometry import (
+    AlignedFace, align_reconstruction_face, apply_jaw_prior, compose_reconstructed_face,
+    fit_jaw_prior, match_projected_face_scale, mouth_boundary,
+    rasterize_face_correspondence, reconstruction_to_image, render_reconstruction,
+    reproject_face_texture, reproject_mouth_opening, transfer_reconstruction_parameters,
+)
+from morphalo.nodes.preprocess.wiring import (
+    FACE_SOURCE_CHANNELS, FaceSourceBundle, FaceSourceRegistry,
+)
+from morphalo.nodes.sdxl_resolve import resolve_single_image_path
 from morphalo.nodes.vision.face_landmarks import mp_face_landmarks_xyz
+from morphalo.nodes.rendering.reproject import fill_enclosed_holes
 from third_party.tddfa_v3.runtime import COEFFICIENT_SLICES
 
 
@@ -39,15 +48,14 @@ class Config:
     face_landmarker_task: str
     repo_id: str
     revision: str
-    preserve: tuple[str, ...]
-    color_transfer: float
+    texture: str
     occlusion_threshold: float
     save_debug: bool
 
 
 def _read_cfg(spec: dict, node_id: str) -> Config:
     """
-    Validate reconstruction settings and mandatory parameter provenance.
+    Validate the model and reconstruction settings.
 
     Parameters
     ----------
@@ -59,7 +67,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
     Returns
     -------
     Config
-        Source identity is implicit; only expression and albedo can be selected.
+        Validated model, texture, occlusion, and diagnostic settings.
 
     Raises
     ------
@@ -76,44 +84,16 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
     if not isinstance(task, str) or not task:
         raise ValueError(f"'{node_id}': model.face_landmarker_task required")
 
-    preserve = params.get('preserve', [])
-    allowed = {'expression', 'albedo'}
+    unknown = params.keys() - {'texture', 'occlusion_threshold'}
+    if unknown:
+        names = ', '.join(sorted(map(str, unknown)))
+        raise ValueError(f"'{node_id}': unsupported params: {names}")
 
-    if (not isinstance(preserve, (list, tuple))
-            or not all(isinstance(value, str) for value in preserve)
-            or set(preserve) - allowed):
-        raise ValueError(
-            f"'{node_id}': params.preserve accepts only expression and albedo. "
-            'Identity always comes from source and is not configurable. '
-            'Pose, translation, and illumination always come from target.'
-        )
+    texture = params.get('texture', 'pixel')
+    if not isinstance(texture, str) or texture not in ('pixel', 'albedo'):
+        raise ValueError(f"'{node_id}': params.texture must be 'pixel' or 'albedo'")
 
-    try:
-        color_transfer = float(params.get('color_transfer', 0.0))
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"'{node_id}': params.color_transfer must be a number in [0, 1]"
-        ) from exc
-    if not np.isfinite(color_transfer) or not 0.0 <= color_transfer <= 1.0:
-        raise ValueError(
-            f"'{node_id}': params.color_transfer must be finite and in [0, 1]"
-        )
-    if color_transfer > 0.0 and 'albedo' in preserve:
-        raise ValueError(
-            f"'{node_id}': params.color_transfer > 0 is incompatible with "
-            "preserve=['albedo']; color matching requires target albedo"
-        )
-
-    try:
-        occlusion_threshold = float(params.get('occlusion_threshold', 0.0))
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"'{node_id}': params.occlusion_threshold must be a number in [0, 1]"
-        ) from exc
-    if not np.isfinite(occlusion_threshold) or not 0.0 <= occlusion_threshold <= 1.0:
-        raise ValueError(
-            f"'{node_id}': params.occlusion_threshold must be finite and in [0, 1]"
-        )
+    occlusion_threshold = read_occlusion_threshold(params, node_id)
 
     debug = spec.get('debug', {})
 
@@ -127,8 +107,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
         face_landmarker_task=task,
         repo_id=str(model.get('id', ASSET_REPOSITORY)),
         revision=str(model.get('revision', 'main')),
-        preserve=tuple(dict.fromkeys(preserve)),
-        color_transfer=color_transfer,
+        texture=texture,
         occlusion_threshold=occlusion_threshold,
         save_debug=bool(debug.get('save_debug', False)),
     )
@@ -138,33 +117,6 @@ def _load_rgb(path: Path) -> np.ndarray:
     """Load a filesystem image as an independent uint8 RGB array."""
     with Image.open(path) as image:
         return np.array(image.convert('RGB'))
-
-
-def _load_occlusion(path: Path, shape: tuple) -> np.ndarray:
-    """
-    Load a target-space occlusion mask using white-as-protected semantics.
-
-    Parameters
-    ----------
-    path : pathlib.Path
-        Grayscale or RGB mask image. White protects fully; black permits changes.
-    shape : tuple[int, ...]
-        Target shape beginning with height and width. Differing mask dimensions
-        are resized by nearest neighbor, preserving the supplied grayscale levels.
-
-    Returns
-    -------
-    numpy.ndarray
-        Float32 ``(H, W)`` protection alpha in [0, 1], including soft edges.
-    """
-    with Image.open(path) as image:
-        mask = image.convert('L')
-        size = (shape[1], shape[0])
-
-        if mask.size != size:
-            mask = mask.resize(size, resample=Image.Resampling.NEAREST)
-
-        return np.asarray(mask, dtype=np.float32) / 255.0
 
 
 def _save_reconstruction(
@@ -272,36 +224,39 @@ def _save_reconstruction(
 
 
 @dataclass
-class FaceReconstruction(CudaPostRunMixin, NodeRef):
+class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
     """
-    Reconstruct and transfer source facial identity with 3DDFA-V3.
+    Reconstruct a target face using independently wired 3DDFA-V3 references.
 
-    The default input supplies the target image. The ``source`` attachment
-    supplies one or more views of the same identity. MediaPipe supplies five
-    landmarks to the original 3DDFA-V3 alignment routine; a ResNet-50 regresses
-    the morphable-model parameters from its 224-by-224 RGB crop.
+    The default input supplies the target image. Use ``source.add()`` to assign
+    one or more references to identity, expression, skin chroma, or jaw span.
+    Each channel uses only its own references. Identity and expression come
+    from the target when their channels have no usable views. The target also
+    supplies pose, placement, and illumination.
 
-    Identity geometry always comes from the arithmetic mean of source identity
-    coefficients. Rotation, translation, and spherical-harmonic illumination
-    always come from target. Expression and albedo default to target and may
-    optionally be selected from source. Diagnostic neutral renders use fixed
-    studio lighting; the transferred color render uses target illumination.
+    MediaPipe supplies five landmarks to the 3DDFA-V3 alignment routine.
+    A ResNet-50 regresses the morphable-model parameters from the aligned
+    224-by-224 RGB crop. Appearance comes from reprojected target pixels
+    by default, or from target albedo rendered under target illumination.
 
-    The output is an RGB reconstruction composite. Conditioning maps can be
-    produced by subsequent nodes. Skin microtexture remains the responsibility
-    of downstream identity-conditioned image generation.
+    The output is an RGB reconstruction composite. Subsequent nodes can use
+    it directly or derive conditioning maps from it.
 
     Processing flow
     ---------------
     1. Align and reconstruct the target to obtain destination pose, placement,
        illumination, and the original face silhouette.
-    2. Infer coefficients for each usable source view and average them in the
-       shared model basis. Transfer identity and optional source groups into
-       the target vector.
-    3. Render the mixed face in the target frame and optionally match its colors
-       to reliable original-target face pixels. Radially deform the original
-       silhouette beneath the eroded replacement silhouette and feather the
-       RGB render onto the warped background.
+    2. Resolve keyed source slots and detect each distinct image once.
+       Average identity and expression independently in the shared model
+       basis. Select a jaw reference and sample chroma from their own views.
+    3. Match the mixed face's projected forehead-to-chin length around its eye
+       center when it differs from the target by more than 5%. Reproject target
+       pixels through corresponding triangles or render target albedo on the
+       mixed mesh. Reproject visible mouth interiors from an expression
+       reference or from the target when it supplies the expression.
+       Optionally transfer source skin chroma. Radially deform the
+       original silhouette beneath the eroded replacement silhouette and
+       feather the face onto the warped background.
     4. Save the composite and JSON card. When debug is enabled, also save
        separate source, target, and mixed reconstructions with numeric geometry.
 
@@ -336,28 +291,11 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
             ``~/.cache/huggingface/hub``, as other Morphalo weights do.
 
         ``params`` : dict, optional
-            ``preserve`` : list[str], optional
-                Additional source groups to transfer:
-
-                - ``'expression'``: facial deformation.
-                - ``'albedo'``: surface color before lighting.
-
-                Default: ``[]``. Identity is always transferred implicitly and
-                must not be listed. Pose, placement, and illumination always
-                remain those of the target.
-
-            ``color_transfer`` : float, optional
-                Strength of Lab-space statistical matching to the original
-                target face. Range: [0, 1]. Default: 0 disables matching.
-                Only compatible with target albedo: a positive value together
-                with ``preserve=['albedo']`` raises ValueError.
-
-                After rendering and before feathering, statistics are estimated
-                from the common interior of original and reconstructed masks,
-                excluding occlusion and a two-pixel boundary margin. Correction
-                is applied to the full visible render. No surviving samples
-                leaves the render unchanged. Raw mixed debug renders and decoded
-                vertex colors retain the model prediction for comparison.
+            ``texture`` : {'pixel', 'albedo'}, optional
+                With ``'pixel'`` (default), reproject target RGB using corresponding
+                mesh triangles and camera depths. Where no visible correspondence
+                is available, use target RGB at that destination. With
+                ``'albedo'``, render inferred target albedo and lighting.
 
             ``occlusion_threshold`` : float, optional
                 Threshold for blocking radial warp directions. Range: [0, 1].
@@ -378,9 +316,21 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
     ------
     default : dict
         One target path under ``image`` or ``path``.
-    source : dict
-        Source paths under ``image``, ``images``, or ``path``. Undetected faces
-        are reported and skipped; execution fails if no source remains.
+    source:<key> : dict
+        A source slot declared with ``source.add(channels, key=...)``.
+        Accepts one or more paths under ``image``, ``images``, or ``path``.
+        At least one slot is required. Undetected faces are reported and
+        skipped. Execution requires at least one detected source face.
+
+        Available channels:
+
+        - ``'identity'``: transfer mean identity coefficients.
+        - ``'expression'``: transfer mean expression coefficients.
+        - ``'jaw-span'``: fit the mandibular prior using the view with the
+          smallest combined yaw, pitch, and roll among these references.
+        - ``'color'``: transfer median Lab a/b skin chroma. Sample the
+          central forehead, with the nose bridge as fallback.
+
     occlusion : dict, optional
         Target-space occlusion mask path under ``image`` or ``path``, connected
         through :meth:`occlusion`. White protects original pixels and black
@@ -396,10 +346,13 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
         ``image``, ``composite`` : str
             Two references to the same saved RGB composite.
         ``source_images`` : list[str]
-            Source images whose detected faces contributed to the source mean.
+            Resolved paths of distinct source images with detected faces.
         ``source_views`` : list[dict]
-            Operational source records containing only each contributing image
-            path. Numeric and visual source diagnostics live under ``debug``.
+            Records of detected source views, each containing its resolved
+            image path. Numeric and visual diagnostics live under ``debug``.
+        ``source_channels`` : dict[str, list[str]]
+            Effective image paths by declared channel. Empty lists indicate
+            that the channel supplied no usable result for the composite.
         ``rejected_source_images`` : list[dict]
             Undetected source faces, with their image paths and failure reasons.
         ``target_image`` : str
@@ -412,7 +365,9 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
             Resolved model/assets, device, revision, and transfer configuration.
         ``composition`` : dict
             Applied destination-erosion and feathering radii in pixels. Enabled
-            color transfer also reports sample count and whether it was applied.
+            skin chroma transfer reports contributing views and whether it was applied.
+            A reprojected mouth interior reports its donor image and pixel count
+            under ``mouth_texture``.
         ``timing`` : dict
             ``seconds`` measures processing after model loading, including all
             optional diagnostic renders and file writes. Writing the final JSON
@@ -435,8 +390,8 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
                 each reconstruction's inferred lighting, with target lighting
                 for the mixed face.
             ``mean_source_coefficients`` : dict[str, list[float]]
-                Averaged source groups, including pose/light groups retained
-                solely for diagnosis rather than transferred to the target.
+                Mean coefficient groups actually transferred from source
+                views, keyed by identity or expression.
             ``warp`` : dict
                 Shared radial center, ray count, transition width, maximum
                 displacement, and minimum radial Jacobian; empty for an identity
@@ -447,10 +402,10 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
 
     Notes
     -----
-    All source views must depict the same person. Source coefficients are
-    averaged equally; target pose, translation, and lighting are never averaged
-    into that identity. Without debug, source meshes are neither decoded nor
-    rendered; the target mask and mixed color render remain necessary.
+    Identity references should depict the same person. Expression references
+    may depict another person. An image appearing in multiple slots is
+    analyzed once and contributes at most once per selected channel.
+    Debug color renders show model-lit albedo in either texture mode.
 
     Composition requires the mask-union center inside both silhouettes,
     including the eroded new face. Each ray uses the furthest original-boundary
@@ -473,7 +428,12 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
     Connect images using the standard target edge and source attachment::
 
         target >> reconstruction
-        source_views >> reconstruction.source()
+        source_views >> reconstruction.source.add(
+            ['identity', 'jaw-span'], key='identity_refs',
+        )
+        expression_ref >> reconstruction.source.add(
+            ['expression'], key='expression_ref',
+        )
 
     Optionally protect foreground occluders using a white-on-black mask::
 
@@ -485,52 +445,22 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
             'model': {
                 'face_landmarker_task': '~/models/mediapipe/face_landmarker.task',
             },
-            'params': {'preserve': ['albedo']},
+            'params': {'texture': 'pixel'},
         }
     """
 
     spec: SpecInput = field(default_factory=dict)
+    source: FaceSourceRegistry = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.source = FaceSourceRegistry(owner=self)
 
     @property
     def uses_cuda(self) -> bool:
         """Return whether reconstruction uses CUDA."""
         cfg = _read_cfg(resolve_spec(self.spec), self.id)
         return is_cuda_device(cfg.device)
-
-    def source(self) -> AttachmentSink:
-        """
-        Declare the source-identity attachment, separate from the target input.
-
-        Connect one image or several views of the same person. Each detected
-        face supplies coefficients in the shared 3DDFA-V3 basis; their mean
-        determines identity and any additional groups selected in ``preserve``.
-        The default input supplies target pose, placement, and illumination.
-        Images with no detected source face are reported and skipped; at least
-        one usable source is required.
-
-        Examples
-        --------
-        Supply the target through the normal edge and source views through
-        this dedicated attachment::
-
-            target >> reconstruction
-            source_front >> reconstruction.source()
-            source_oblique >> reconstruction.source()
-
-        A FileImage node producing several image paths can supply all views::
-
-            source_images >> reconstruction.source()
-
-        Returns
-        -------
-        AttachmentSink
-            Source sink accepting one or more views of the same person.
-        """
-        return AttachmentSink(
-            name=f'source:{self.id}',
-            target=self,
-            input_id='source',
-        )
 
     def occlusion(self) -> AttachmentSink:
         """
@@ -614,12 +544,7 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
             path=None,
             input=input,
         )
-        sources = resolve_image_paths(
-            node_id=self.id,
-            path=None,
-            input=input,
-            input_key='source',
-        )
+        sources = FaceSourceBundle(self.source.specs, node_id=self.id, input=input)
 
         occlusion_path = None
         if input is not None and input.get('occlusion') is not None:
@@ -639,7 +564,7 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
 
         target_rgb = _load_rgb(target_path)
         occlusion = (
-            _load_occlusion(occlusion_path, target_rgb.shape)
+            load_face_occlusion(occlusion_path, target_rgb.shape)
             if occlusion_path is not None else None
         )
         target_landmarks = mp_face_landmarks_xyz(
@@ -654,14 +579,13 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
         if cfg.save_debug:
             debug_dir.mkdir(parents=True, exist_ok=True)
 
-        # Only target visibility and transferred color are needed to compose.
-        # Neutral shading and all source geometry are diagnostic work.
+        use_pixels = cfg.texture == 'pixel'
+        fit_jaw = 'jaw-span' in sources.channels
+        transfer_color = 'color' in sources.channels
         target_fields = ('color', 'shape') if cfg.save_debug else ()
 
-        # The target provides pose, placement, lighting, and groups not selected
-        # from source. Its rendered silhouette also tells composition which
-        # original-face region must fit beneath the transferred face. Keep the
-        # crop transforms to map both meshes into this same full-image frame.
+        # Both meshes share the target projection. The original silhouette
+        # defines the region that must fit beneath the reconstructed face.
         target_alignment = align_reconstruction_face(
             target_rgb, target_landmarks, runtime.reference,
         )
@@ -669,14 +593,15 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
         target_decoded = runtime.decode(
             target_coefficients, render_fields=target_fields,
         )
-        target_raster = render_reconstruction(
-            target_decoded, runtime.triangles, render_fields=target_fields,
-        )
-        target_render = reconstruction_to_image(
-            target_raster, target_alignment, target_rgb.shape,
-        )
-        target_view = {'image': str(target_path)}
+        if cfg.save_debug or not use_pixels:
+            target_raster = render_reconstruction(
+                target_decoded, runtime.triangles, render_fields=target_fields,
+            )
+            target_render = reconstruction_to_image(
+                target_raster, target_alignment, target_rgb.shape,
+            )
 
+        target_view = {'image': str(target_path)}
         if cfg.save_debug:
             target_view.update(_save_reconstruction(
                 debug_dir, 'target', target_rgb, target_alignment,
@@ -684,14 +609,20 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
                 target_raster, target_render,
             ))
 
-        coefficients, source_views, rejected = [], [], []
-        source_debug_views = []
+        source_views, rejected, source_debug_views = [], [], []
+        source_channels = {
+            channel: [] for channel in FACE_SOURCE_CHANNELS if channel in sources.channels
+        }
+        coefficients = {'identity': [], 'expression': []}
+        expression_views = []
+        source_chroma = []
+        chroma_paths = []
 
-        # Every usable source contributes one coefficient vector to the mean.
-        # Detection failures are recorded without discarding the other views.
-        # Source geometry is unnecessary for transfer: decode/render/save it
-        # only for visual comparison when debug is enabled.
-        for path in sources:
+        # Paths are deduplicated by the bundle. Each view is inferred at
+        # most once, and only its assigned channels use that observation.
+        jaw_reference = None
+        jaw_reference_angle = np.inf
+        for path, channels in sources.views.items():
             rgb = _load_rgb(path)
 
             try:
@@ -702,12 +633,37 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
                 rejected.append({'image': str(path), 'reason': str(exc)})
                 continue
 
-            alignment = align_reconstruction_face(
-                rgb, landmarks, runtime.reference,
-            )
-
-            values = runtime.infer(alignment.rgb)
             view = {'image': str(path)}
+            source_views.append(view)
+            if 'color' in channels:
+                chroma = estimate_skin_chroma(rgb, landmarks)
+                if chroma is not None:
+                    source_chroma.append(chroma)
+                    chroma_paths.append(str(path))
+
+            if channels == {'color'} and not cfg.save_debug:
+                continue
+
+            alignment = align_reconstruction_face(rgb, landmarks, runtime.reference)
+            values = runtime.infer(alignment.rgb)
+            for channel in coefficients:
+                if channel in channels:
+                    coefficients[channel].append(values)
+                    source_channels[channel].append(str(path))
+
+            if 'expression' in channels:
+                rotation = COEFFICIENT_SLICES['rotation']
+                delta = values[rotation] - target_coefficients[rotation]
+                distance = np.linalg.norm(np.arctan2(np.sin(delta), np.cos(delta)))
+                expression_views.append((distance, path, alignment, values))
+
+            if 'jaw-span' in channels:
+                angles = values[COEFFICIENT_SLICES['rotation']]
+                angle = np.linalg.norm(np.arctan2(
+                    np.sin(angles), np.cos(angles)))
+                if angle < jaw_reference_angle:
+                    jaw_reference_angle = angle
+                    jaw_reference = (path, values, alignment, landmarks)
 
             if cfg.save_debug:
                 decoded = runtime.decode(values)
@@ -716,46 +672,129 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
                 source_debug_views.append({
                     **view,
                     **_save_reconstruction(
-                        debug_dir, f'source_{len(source_views) + 1}', rgb, alignment,
+                        debug_dir, f'source_{len(source_views)}', rgb, alignment,
                         values, decoded, runtime.triangles, raster, mapped,
                     ),
                 })
-            source_views.append(view)
-            coefficients.append(values)
 
-        if not coefficients:
+        if not source_views:
             raise RuntimeError(
-                f"FaceReconstruction node '{self.id}': no source face could be detected"
+                f"TDDFAFaceReconstruction node '{self.id}': no source face could be detected"
             )
 
-        # Transfer groups in coefficient space, preserving target pose and
-        # lighting. Render the mixed vector using the target crop's camera frame.
-        mean, mixed = transfer_reconstruction_parameters(
-            coefficients, target_coefficients, cfg.preserve,
-        )
+        means, mixed = transfer_reconstruction_parameters(coefficients, target_coefficients)
 
-        mixed_fields = ('color', 'shape') if cfg.save_debug else ('color',)
+        mixed_fields = () if use_pixels else ('color',)
+        if cfg.save_debug:
+            mixed_fields = ('color', 'shape')
         mixed_decoded = runtime.decode(mixed, render_fields=mixed_fields)
 
-        mixed_raster = render_reconstruction(
-            mixed_decoded, runtime.triangles, render_fields=mixed_fields,
+        jaw_width = 1.0
+        jaw_debug = {}
+
+        if jaw_reference is not None:
+            path, reference_values, alignment, landmarks = jaw_reference
+            fit_values = reference_values.copy()
+            identity = COEFFICIENT_SLICES['identity']
+            fit_values[identity] = mixed[identity]
+            fit = fit_jaw_prior(runtime, fit_values, alignment, landmarks)
+            jaw_debug = {'image': str(path), 'measured': fit is not None}
+
+            if fit is not None:
+                jaw_width = fit.width
+                source_channels['jaw-span'].append(str(path))
+                mixed_decoded = apply_jaw_prior(
+                    runtime=runtime,
+                    decoded=mixed_decoded,
+                    coefficients=mixed,
+                    fit=fit,
+                )
+                jaw_debug.update(
+                    error_before=fit.error_before,
+                    error_after=fit.error_after,
+                )
+
+        # Scale in screen space so the color raster and warp mask share the
+        # corrected silhouette. Camera depth still comes from the decoder.
+        mixed_decoded['screen_vertices'], projected_scale = match_projected_face_scale(
+            target_decoded['screen_vertices'], mixed_decoded['screen_vertices'],
+            target_alignment.crop_to_image,
         )
-        mixed_render = reconstruction_to_image(
-            mixed_raster, target_alignment, target_rgb.shape,
-        )
+
+        if cfg.save_debug or not use_pixels:
+            mixed_raster = render_reconstruction(
+                mixed_decoded, runtime.triangles, render_fields=mixed_fields,
+            )
+            mixed_render = reconstruction_to_image(
+                mixed_raster, target_alignment, target_rgb.shape,
+            )
+
+        if use_pixels or source_chroma:
+            target_mask, mixed_mask, sample_xy, visible = rasterize_face_correspondence(
+                target_decoded, mixed_decoded, runtime.triangles, target_alignment,
+                target_rgb.shape, occlusion=occlusion,
+            )
+
+        if use_pixels:
+            inserted = reproject_face_texture(target_rgb, mixed_mask, sample_xy, visible)
+        else:
+            target_mask = target_render['mask']
+            inserted = mixed_render
+
+        color_metadata = {'applied': False, 'source_views': 0}
+        if source_chroma:
+            color, color_metadata = apply_skin_chroma(
+                inserted['color'], inserted['mask'], target_landmarks,
+                sample_xy, visible, source_chroma, occlusion=occlusion,
+            )
+            inserted = {**inserted, 'color': color}
+
+        mouth_patch = None
+        mouth_donor = None
+        openings = fill_enclosed_holes(inserted['mask']) & ~inserted['mask']
+        boundary = mouth_boundary(runtime.triangles) if openings.any() else None
+        if boundary is not None:
+            # Try the expression views in order of pose proximity until a
+            # visible aperture supplies pixels. Target expression uses target RGB.
+            candidates = sorted(expression_views, key=lambda view: view[0])
+            if not candidates:
+                candidates = [(0.0, target_path, target_alignment, target_coefficients)]
+            for _, path, alignment, values in candidates:
+                is_target = path == target_path
+                rgb = target_rgb if is_target else _load_rgb(path)
+                decoded = target_decoded if is_target else runtime.decode(values, render_fields=())
+                mouth_patch = reproject_mouth_opening(
+                    rgb, decoded, alignment, mixed_decoded, target_alignment,
+                    runtime.triangles, boundary, openings,
+                    donor_occlusion=occlusion if is_target else None,
+                )
+                if mouth_patch is not None:
+                    mouth_donor = path
+                    break
+
         composite, composition = compose_reconstructed_face(
-            target_rgb, target_render['mask'], mixed_render,
+            target_rgb, target_mask, inserted,
+            mouth_patch=mouth_patch,
             occlusion_mask=occlusion,
-            color_transfer=cfg.color_transfer,
             occlusion_threshold=cfg.occlusion_threshold,
             collect_diagnostics=cfg.save_debug,
         )
+        if mouth_patch is not None:
+            composition['mouth_texture'] = {
+                'image': str(mouth_donor), 'pixels': int(mouth_patch.mask.sum()),
+            }
+        if transfer_color:
+            composition['color'] = color_metadata
+            if color_metadata['applied']:
+                source_channels['color'] = chroma_paths
 
         Image.fromarray(composite).save(out_path)
 
-        # Warp statistics are diagnostic only; composition keeps its operational
-        # radii in both modes. All optional additions belong under one debug key.
+        # Keep the warp statistics and the jaw fit's contour errors in debug.
         warp_diagnostics = composition.pop('warp')
+        composition['projected_scale'] = projected_scale
+        if fit_jaw:
+            composition['jaw_width'] = jaw_width
         debug = {}
         if cfg.save_debug:
             om = {}
@@ -776,9 +815,9 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
                         mixed_decoded, runtime.triangles, mixed_raster, mixed_render,
                     ),
                     'warp': warp_diagnostics,
+                    **({'jaw_prior': {'width': jaw_width, **jaw_debug}} if fit_jaw else {}),
                     'mean_source_coefficients': {
-                        name: mean[indices].tolist()
-                        for name, indices in COEFFICIENT_SLICES.items()
+                        name: values.tolist() for name, values in means.items()
                     },
                     **om,
                 }
@@ -803,11 +842,12 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
             'target_image': str(target_path),
             'source_images': [view['image'] for view in source_views],
             'source_views': source_views,
+            'source_channels': source_channels,
             'rejected_source_images': rejected,
             'parameter_origins': {
                 name: (
                     'source_mean'
-                    if name == 'identity' or name in cfg.preserve else 'target'
+                    if name in means else 'target'
                 )
                 for name in COEFFICIENT_SLICES
             },
@@ -819,8 +859,7 @@ class FaceReconstruction(CudaPostRunMixin, NodeRef):
                 'assets': {name: str(path) for name, path in runtime.assets.items()},
             },
             'params': {
-                'preserve': list(cfg.preserve),
-                'color_transfer': cfg.color_transfer,
+                'texture': cfg.texture,
                 'occlusion_threshold': cfg.occlusion_threshold,
             },
             'composition': composition,

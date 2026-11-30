@@ -1,8 +1,23 @@
+"""
+Align MediaPipe face landmarks and reproject facial appearance.
+
+Normalize source views into a common landmark frame before fusing their
+relative depth. The resulting geometry can be aligned to a target image and
+used to build a silhouette, reproject the target's RGB pixels, or inspect the
+alignment with a diagnostic overlay.
+"""
+
 from __future__ import annotations
 
-from typing import Iterator, Optional, Tuple
+from typing import Optional, Tuple
 
 import numpy as np
+
+from morphalo.nodes.rendering.rasterize import rasterize_mask
+from morphalo.nodes.rendering.reproject import (
+    displacement_to_coordinates, fill_enclosed_holes, interpolate_displacement_holes,
+    rasterize_displacement, sample_texture,
+)
 
 
 def _estimate_landmark_similarity(
@@ -12,22 +27,24 @@ def _estimate_landmark_similarity(
     """
     Estimate a 3D similarity transform between corresponding landmarks.
 
-    The transform contains translation, uniform scale, and a proper 3D
-    rotation. It deliberately excludes reflection and non-rigid deformation so
-    that the relative shape and expression of the source landmarks remain
-    unchanged.
+    Fit corresponding points by least squares using translation, uniform
+    scale, and a proper 3D rotation. These operations preserve the relative
+    shape and expression of the source landmarks.
 
     Parameters
     ----------
     source_xyz : numpy.ndarray
-        Source landmarks with shape ``(N, 3)``.
+        Source XYZ coordinates of shape ``(N, 3)`` in the source frame.
     target_xyz : numpy.ndarray
-        Target landmarks with shape ``(N, 3)`` and matching topology.
+        Target XYZ coordinates of shape ``(N, 3)``, with rows in the same
+        landmark order as the source.
 
     Returns
     -------
     numpy.ndarray
-        Homogeneous matrix with shape ``(4, 4)`` mapping source to target.
+        Float32 homogeneous matrix of shape ``(4, 4)`` mapping source
+        points to the target frame. Its upper-left block contains the scaled
+        rotation, and its last column contains the translation.
 
     Raises
     ------
@@ -51,7 +68,8 @@ def _estimate_landmark_similarity(
     source_variance = np.mean(np.sum(source_centered ** 2, axis=1))
 
     if source_variance <= np.finfo(np.float64).eps:
-        raise RuntimeError('Could not estimate transform from degenerate landmarks')
+        raise RuntimeError(
+            'Could not estimate transform from degenerate landmarks')
 
     covariance = target_centered.T @ source_centered / source.shape[0]
     left, singular_values, right_t = np.linalg.svd(covariance)
@@ -86,12 +104,20 @@ def _transform_landmarks(
     landmarks_xyz : numpy.ndarray
         Pixel-equivalent landmarks with shape ``(N, 3)``.
     matrix : numpy.ndarray
-        Homogeneous transform with shape ``(4, 4)``.
+        Affine homogeneous transform of shape ``(4, 4)`` following the
+        column-vector convention. Each point is augmented with a final
+        coordinate of one before multiplication.
 
     Returns
     -------
     numpy.ndarray
-        Transformed floating-point landmarks with shape ``(N, 3)``.
+        Transformed float32 landmarks of shape ``(N, 3)`` in the matrix's
+        destination frame.
+
+    Raises
+    ------
+    ValueError
+        If the landmarks or matrix have an incompatible shape.
     """
     landmarks = np.asarray(landmarks_xyz, dtype=np.float32)
     transform = np.asarray(matrix, dtype=np.float32)
@@ -110,26 +136,33 @@ def _transform_landmarks(
     return transformed[:, :3]
 
 
-def _yaw_degrees_from_transform(matrix: np.ndarray) -> float:
+def yaw_degrees_from_transform(matrix: np.ndarray) -> float:
     """
     Extract signed yaw from a MediaPipe facial transformation matrix.
+
+    Recover the nearest proper rotation from the matrix's upper-left block,
+    then measure the angle of its transformed positive Z axis in the XZ
+    plane. A positive angle turns that axis toward positive X.
 
     Parameters
     ----------
     matrix : numpy.ndarray
-        MediaPipe facial transformation matrix with shape ``(4, 4)``.
+        MediaPipe facial transformation matrix of shape ``(4, 4)``, mapping
+        the canonical face into the observed face frame.
 
     Returns
     -------
     float
-        Signed yaw angle in degrees.
+        Signed yaw angle in degrees in the range ``[-180, 180]``.
 
     Raises
     ------
     ValueError
         If the matrix does not have shape ``(4, 4)``.
     RuntimeError
-        If a finite proper rotation cannot be recovered.
+        If the derived yaw is nonfinite.
+    numpy.linalg.LinAlgError
+        If the matrix's linear block cannot be decomposed.
     """
     transform = np.asarray(matrix, dtype=np.float64)
 
@@ -152,7 +185,24 @@ def _yaw_degrees_from_transform(matrix: np.ndarray) -> float:
 
 
 def _depth_yaw_weight(yaw_deg: float) -> float:
-    """Return the agreed depth confidence for an absolute source yaw."""
+    """
+    Assign a depth fusion weight from the source view's absolute yaw.
+
+    The weighting favors moderately oblique views. It peaks at 60 degrees
+    and becomes zero at 80 degrees and beyond.
+    Between those cutoffs the weight decreases with angle. Below 60 degrees
+    it increases with angle. Both branches use a floor of 0.1.
+
+    Parameters
+    ----------
+    yaw_deg : float
+        Signed yaw in degrees. Only its magnitude affects the weight.
+
+    Returns
+    -------
+    float
+        Relative depth weight in ``[0, 1]``.
+    """
     yaw = abs(float(yaw_deg))
 
     if yaw >= 80.0:
@@ -164,42 +214,54 @@ def _depth_yaw_weight(yaw_deg: float) -> float:
     return max(0.1, (80.0 - yaw) / 20.0)
 
 
-def _fuse_source_landmarks(
+def fuse_source_landmarks(
     source_landmarks: list[np.ndarray],
     source_yaws: list[float],
 ) -> tuple[np.ndarray, list[np.ndarray], int, list[float]]:
     """
     Normalize source faces to the most frontal view and fuse their depth.
 
+    Choose the view with the smallest absolute yaw as the reference frame.
+    Fit a 3D similarity transform from each other view into that frame.
+    Keep X/Y from the reference view and average the aligned Z coordinates
+    using the original views' yaw weights.
+
     Parameters
     ----------
     source_landmarks : list[numpy.ndarray]
-        Source XYZ landmark sets with matching ``(N, 3)`` shapes.
+        Nonempty list of source XYZ landmark sets in their own image frames.
+        Each set has shape ``(N, 3)`` and follows the same landmark order.
     source_yaws : list[float]
-        Original signed yaw angle for each source image.
+        Signed yaw in degrees for each source view, in the same order.
 
     Returns
     -------
-    tuple
-        Fused XYZ landmarks, normalized source sets, base index, and depth
-        weights in source order.
+    fused : numpy.ndarray
+        Float32 XYZ landmarks of shape ``(N, 3)`` in the reference frame.
+        The reference view supplies Z when it is the only view or when
+        the sum of the depth weights is zero.
+    normalized : list[numpy.ndarray]
+        Float32 landmark sets aligned to the reference frame, in source order.
+    base_index : int
+        Zero-based index of the reference view in the input list. Ties use
+        the earliest view.
+    weights : list[float]
+        Relative depth weights in source order, before normalization.
 
     Raises
     ------
     ValueError
-        If no source is provided or list lengths and landmark shapes differ.
-
-    Notes
-    -----
-    X and Y deliberately come from the source with minimum absolute yaw. A
-    future optimization may average sufficiently frontal X/Y observations and
-    weight them according to pitch.
+        If there are no source views, the input lists have different lengths,
+        or the landmark sets have different shapes.
+    RuntimeError
+        If a source view has degenerate landmarks or its alignment is nonfinite.
     """
     if not source_landmarks:
         raise ValueError('At least one source landmark set is required')
 
     if len(source_landmarks) != len(source_yaws):
-        raise ValueError('Source landmarks and yaw lists must have equal length')
+        raise ValueError(
+            'Source landmarks and yaw lists must have equal length')
 
     shapes = {np.asarray(points).shape for points in source_landmarks}
 
@@ -240,12 +302,16 @@ def _draw_landmarks(
     """
     Draw visible landmark points on an RGB image copy.
 
+    Round landmark positions to the nearest pixels and draw antialiased
+    circles centered within the image. The circle radius scales with the
+    shorter image dimension and is at least one pixel.
+
     Parameters
     ----------
     image_rgb : numpy.ndarray
         Background image with shape ``(H, W, 3)``.
     landmarks_xy : numpy.ndarray
-        Pixel-space landmarks with shape ``(N, 2)``.
+        X/Y landmarks of shape ``(N, 2)`` in the background image's frame.
     color : tuple[int, int, int]
         RGB point color.
 
@@ -277,7 +343,34 @@ def draw_geometry_alignment(
     target_mask: np.ndarray,
     synthetic_mask: np.ndarray,
 ) -> np.ndarray:
-    """Overlay target and transformed synthetic face geometry for debugging."""
+    """
+    Compare target and transferred facial geometry in a diagnostic image.
+
+    Draw target landmarks in cyan and transferred landmarks in magenta.
+    Overlay the external contours of the target mask in green and the
+    transferred mask in red. All geometry uses the background image frame.
+
+    Parameters
+    ----------
+    image_rgb : numpy.ndarray
+        Background RGB image of shape ``(H, W, 3)``.
+    target_xy, synthetic_xy : numpy.ndarray
+        X/Y landmarks of shape ``(N, 2)`` for the target and transferred
+        faces, respectively, in image pixels.
+    target_mask, synthetic_mask : numpy.ndarray
+        Face coverage masks of shape ``(H, W)``. Values are converted to
+        boolean before finding the contours.
+
+    Returns
+    -------
+    numpy.ndarray
+        RGB copy of the background image with landmarks and contours overlaid.
+
+    Raises
+    ------
+    ValueError
+        If either mask has dimensions different from the background image.
+    """
     import cv2
 
     target = np.asarray(target_mask, dtype=bool)
@@ -328,7 +421,18 @@ def draw_geometry_alignment(
 
 
 def _mediapipe_face_triangles() -> list[tuple[int, int, int]]:
-    """Return triangle indices encoded by MediaPipe's tessellation edges."""
+    """
+    Decode triangle indices from MediaPipe's facial tessellation.
+
+    The tessellation stores each triangle as three consecutive edges.
+    Collect the distinct landmark indices in each group, in edge traversal
+    order, and keep groups with exactly three distinct vertices.
+
+    Returns
+    -------
+    list[tuple[int, int, int]]
+        Zero-based landmark index triples in MediaPipe tessellation order.
+    """
     import mediapipe as mp
 
     connections = (
@@ -353,93 +457,40 @@ def _mediapipe_face_triangles() -> list[tuple[int, int, int]]:
     return triangles
 
 
-def _triangle_rasters(
-    image_shape: tuple[int, ...],
-    points: np.ndarray,
-    triangles: list[tuple[int, int, int]],
-) -> Iterator[tuple[np.ndarray, tuple[slice, slice], np.ndarray]]:
-    """Yield valid mesh triangles and their pixel-space barycentric weights."""
-    height, width = image_shape[:2]
-
-    for triangle in triangles:
-        indices = np.asarray(triangle, dtype=np.int32)
-
-        if np.any(indices < 0) or np.any(indices >= points.shape[0]):
-            continue
-
-        vertices = points[indices]
-        x1, y1 = vertices[0, :2]
-        x2, y2 = vertices[1, :2]
-        x3, y3 = vertices[2, :2]
-        denominator = (y2 - y3) * (x1 - x3) + (x3 - x2) * (y1 - y3)
-
-        if abs(float(denominator)) < 1e-6:
-            continue
-
-        min_x = max(0, int(np.floor(np.min(vertices[:, 0]))))
-        max_x = min(width - 1, int(np.ceil(np.max(vertices[:, 0]))))
-        min_y = max(0, int(np.floor(np.min(vertices[:, 1]))))
-        max_y = min(height - 1, int(np.ceil(np.max(vertices[:, 1]))))
-
-        if min_x > max_x or min_y > max_y:
-            continue
-
-        grid_y, grid_x = np.mgrid[min_y:max_y + 1, min_x:max_x + 1]
-        weight1 = (
-            (y2 - y3) * (grid_x - x3)
-            + (x3 - x2) * (grid_y - y3)
-        ) / denominator
-        weight2 = (
-            (y3 - y1) * (grid_x - x3)
-            + (x1 - x3) * (grid_y - y3)
-        ) / denominator
-        weight3 = 1.0 - weight1 - weight2
-        weights = np.stack((weight1, weight2, weight3))
-        inside = np.all(weights >= -1e-5, axis=0)
-
-        if not np.any(inside):
-            continue
-
-        region = (
-            slice(min_y, max_y + 1),
-            slice(min_x, max_x + 1),
-        )
-
-        yield indices, region, weights
-
-
-def _fill_mask_holes(mask: np.ndarray) -> np.ndarray:
-    """Fill mesh openings that do not connect to the image boundary."""
-    import cv2
-
-    binary = np.asarray(mask, dtype=np.uint8)
-    padded = cv2.copyMakeBorder(
-        binary,
-        1,
-        1,
-        1,
-        1,
-        borderType=cv2.BORDER_CONSTANT,
-        value=0,
-    )
-    exterior = (1 - padded).copy()
-    flood_mask = np.zeros(
-        (exterior.shape[0] + 2, exterior.shape[1] + 2),
-        dtype=np.uint8,
-    )
-    cv2.floodFill(exterior, flood_mask, (0, 0), 0)
-    holes = exterior[1:-1, 1:-1] > 0
-
-    return np.asarray(mask, dtype=bool) | holes
-
-
 def face_mesh_mask(
     image_shape: tuple[int, ...],
     landmarks_xy: np.ndarray,
     *,
     triangles: Optional[list[tuple[int, int, int]]] = None,
 ) -> np.ndarray:
-    """Rasterize the complete projected face mesh as a boolean mask."""
+    """
+    Rasterize the facial silhouette and fill enclosed mesh openings.
+
+    Use the projected X/Y triangles to determine coverage. Fill enclosed
+    gaps such as the eye and mouth openings in the default tessellation so
+    the mask describes the entire face region for compositing.
+
+    Parameters
+    ----------
+    image_shape : tuple[int, ...]
+        Image shape beginning with height and width.
+    landmarks_xy : numpy.ndarray
+        Projected landmarks in image pixels, with shape ``(N, 2)`` or
+        ``(N, 3)``. Only the first two coordinates contribute to coverage.
+    triangles : list[tuple[int, int, int]] or None, optional
+        Zero-based indices into the landmark array. Defaults to the
+        MediaPipe facial tessellation.
+
+    Returns
+    -------
+    numpy.ndarray
+        Boolean silhouette of shape ``(H, W)``, including enclosed openings.
+
+    Raises
+    ------
+    ValueError
+        If landmarks are not a two-dimensional array with two or three columns.
+    """
     points = np.asarray(landmarks_xy, dtype=np.float32)
 
     if points.ndim != 2 or points.shape[1] not in (2, 3):
@@ -448,87 +499,89 @@ def face_mesh_mask(
     mesh_triangles = (
         _mediapipe_face_triangles() if triangles is None else triangles
     )
-    coverage = np.zeros(image_shape[:2], dtype=bool)
-
-    for _, region, weights in _triangle_rasters(
-        image_shape,
-        points,
-        mesh_triangles,
-    ):
-        coverage[region] |= np.all(weights >= -1e-5, axis=0)
+    coverage = rasterize_mask(points[:, :2], mesh_triangles, image_shape[:2])
 
     # Eyes and lips are intentional openings in the MediaPipe tessellation,
     # but face replacement needs one continuous region enclosing the complete
     # projected facial surface.
-    return _fill_mask_holes(coverage)
+    return fill_enclosed_holes(coverage)
 
 
-def draw_luminance_map(
-    image_shape: tuple[int, ...],
-    landmarks_xyz: np.ndarray,
-    vertex_luminance: np.ndarray,
+def reproject_face_rgb(
+    target_rgb: np.ndarray,
+    target_xyz: np.ndarray,
+    transferred_xyz: np.ndarray,
     *,
-    triangles: Optional[list[tuple[int, int, int]]] = None,
+    triangles: list[tuple[int, int, int]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Rasterize vertex luminance over a projected MediaPipe face mesh."""
-    import cv2
+    """
+    Reproject target RGB pixels onto a transferred MediaPipe face mesh.
 
-    height, width = image_shape[:2]
-    points = np.asarray(landmarks_xyz, dtype=np.float32)
-    luminance = np.asarray(vertex_luminance, dtype=np.float32).reshape(-1)
+    Interpolate the destination-to-target displacement with screen-space
+    barycentric weights. At overlaps, the smallest interpolated destination
+    depth selects the visible triangle. Fill the displacement in enclosed
+    openings so eyes and the inside of the mouth also sample the target
+    image. RGB sampling is bilinear and extends the nearest image edge
+    for positions outside the frame.
 
-    if points.ndim != 2 or points.shape[1] != 3:
-        raise ValueError('Luminance landmarks must have shape (N, 3)')
+    Parameters
+    ----------
+    target_rgb : numpy.ndarray
+        Target RGB image with shape ``(H, W, 3)`` and dtype ``uint8``.
+    target_xyz : numpy.ndarray
+        Finite landmarks of the original target face, of shape ``(N, 3)``.
+        Texture sampling uses their X/Y coordinates in target image pixels.
+    transferred_xyz : numpy.ndarray
+        Transferred facial geometry of shape ``(N, 3)``, in the same landmark
+        order and image frame. X/Y give destination positions and smaller
+        relative Z indicates a closer surface.
+    triangles : list[tuple[int, int, int]] or None, optional
+        Vertex indices for each triangle. By default, use the MediaPipe facial
+        tessellation.
 
-    if luminance.shape[0] != points.shape[0]:
-        raise ValueError('Vertex luminance must match the landmark count')
+    Returns
+    -------
+    rgb : numpy.ndarray
+        Reprojected RGB in the target image frame. Pixels outside the mask
+        are black.
+    mask : numpy.ndarray
+        Boolean coverage with shape ``(H, W)``, including enclosed openings.
 
-    mesh_triangles = (
-        _mediapipe_face_triangles() if triangles is None else triangles
-    )
-    z_buffer = np.full((height, width), np.inf, dtype=np.float32)
-    output = np.zeros((height, width), dtype=np.float32)
+    Raises
+    ------
+    ValueError
+        If the landmark arrays have different shapes, are empty, or contain
+        nonfinite coordinates.
+    """
+    target = np.asarray(target_xyz, dtype=np.float32)
+    points = np.asarray(transferred_xyz, dtype=np.float32)
 
-    for indices, region, weights in _triangle_rasters(
-        image_shape,
-        points,
-        mesh_triangles,
+    if (
+        target.shape != points.shape
+        or points.ndim != 2
+        or points.shape[1] != 3
+        or not len(points)
+        or not np.isfinite(target).all()
+        or not np.isfinite(points).all()
     ):
-        vertices = points[indices]
-        weight1, weight2, weight3 = weights
-        inside = np.all(weights >= -1e-5, axis=0)
+        raise ValueError(
+            'Face reprojection requires matching finite (N, 3) landmarks')
 
-        interpolated_z = (
-            weight1 * vertices[0, 2]
-            + weight2 * vertices[1, 2]
-            + weight3 * vertices[2, 2]
-        )
-        interpolated_luminance = (
-            weight1 * luminance[indices[0]]
-            + weight2 * luminance[indices[1]]
-            + weight3 * luminance[indices[2]]
-        )
-        z_region = z_buffer[region]
-        output_region = output[region]
-        visible = inside & (interpolated_z < z_region)
-        z_region[visible] = interpolated_z[visible]
-        output_region[visible] = interpolated_luminance[visible]
-
-    face_mask = face_mesh_mask(
-        image_shape,
-        points[:, :2],
-        triangles=mesh_triangles,
+    mesh_triangles = _mediapipe_face_triangles() if triangles is None else triangles
+    coverage, displacement = rasterize_displacement(
+        target[:, :2], points[:, :2], points[:, 2],
+        mesh_triangles, target_rgb.shape[:2],
     )
-    missing = face_mask & ~np.isfinite(z_buffer)
+    # The MediaPipe tessellation leaves eye and mouth openings.
+    mask = fill_enclosed_holes(coverage)
+    displacement = interpolate_displacement_holes(
+        displacement=displacement,
+        holes=mask & ~coverage
+    )
+    face = sample_texture(
+        target_rgb,
+        displacement_to_coordinates(displacement),
+        mask
+    )
 
-    # MediaPipe leaves openings around eyes and lips. Their luminance should be
-    # a continuous low-frequency surface, not holes exposed to the background.
-    if np.any(missing):
-        output = cv2.inpaint(
-            output,
-            missing.astype(np.uint8) * 255,
-            inpaintRadius=3.0,
-            flags=cv2.INPAINT_TELEA,
-        )
-
-    return np.clip(output, 0.0, 255.0).astype(np.uint8), face_mask
+    return face, mask

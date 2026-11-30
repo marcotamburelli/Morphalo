@@ -299,7 +299,7 @@ def test_radial_warp_contains_face_despite_multiple_boundary_crossings(concave_d
 
 
 def test_reconstruction_feathering_does_not_change_warp_or_dilate_original(monkeypatch):
-    from morphalo.nodes.preprocess.utils import face_reconstruction_geometry as geometry
+    from morphalo.nodes.preprocess.utils import tddfa_geometry as geometry
 
     y, x = np.mgrid[:96, :96]
     original = (x - 48) ** 2 + (y - 48) ** 2 <= 30 ** 2
@@ -321,6 +321,70 @@ def test_reconstruction_feathering_does_not_change_warp_or_dilate_original(monke
     assert first['feather_radius'] == 2
     assert second['feather_radius'] == 6
     assert not np.array_equal(narrow, wide)
+
+
+def test_reconstruction_fills_enclosed_opening_and_restores_protected_pixels():
+    from morphalo.nodes.preprocess.utils.tddfa_geometry import (
+        MouthPatch, compose_reconstructed_face,
+    )
+
+    target = np.full((100, 100, 3), [245, 5, 25], dtype=np.uint8)
+    silhouette = np.zeros(target.shape[:2], dtype=bool)
+    silhouette[20:80, 20:80] = True
+    silhouette[20:32, 38:43] = False  # Connected to the exterior.
+    original = silhouette.copy()
+    original[48:53, 46:55] = False
+    hole = np.zeros_like(silhouette)
+    hole[53:57, 44:56] = True
+    inserted = {'mask': silhouette & ~hole, 'color': np.full_like(target, 180)}
+    protection = np.zeros_like(silhouette, dtype=np.float32)
+    protection[54, 49] = 1.0
+    # The patch straddles the opening, but the reconstructed lip stays on top.
+    patch_color = np.full((4, 8, 3), [225, 180, 140], dtype=np.uint8)
+    patch = MouthPatch((slice(53, 57), slice(42, 50)), patch_color, np.ones((4, 8), bool))
+
+    result, _ = compose_reconstructed_face(
+        target, original, inserted, mouth_patch=patch, occlusion_mask=protection,
+    )
+
+    expected = patch_color[:, 2:].copy()
+    expected[1, 5] = target[54, 49]
+    np.testing.assert_array_equal(result[53:57, 44:50], expected)
+    assert np.all(result[55, 51] == 0)
+    np.testing.assert_array_equal(result[54, 49], target[54, 49])
+    np.testing.assert_array_equal(result[53, 43], inserted['color'][53, 43])
+    np.testing.assert_array_equal(result[25, 40], target[25, 40])
+    assert np.all(inserted['color'] == 180)
+    assert not np.any(inserted['mask'][hole])
+
+
+def test_mouth_patch_highlights_follow_local_face_luminance():
+    from morphalo.nodes.preprocess.utils.tddfa_geometry import (
+        MouthPatch, compose_reconstructed_face,
+    )
+
+    face = np.full((100, 100, 3), [147, 105, 79], dtype=np.uint8)
+    silhouette = np.zeros(face.shape[:2], dtype=bool)
+    silhouette[20:80, 20:80] = True
+    region = (slice(50, 56), slice(38, 62))
+    mesh_mask = silhouette.copy()
+    mesh_mask[region] = False
+    color = np.empty((6, 24, 3), dtype=np.uint8)
+    color[:, :8] = [48, 22, 19]
+    color[:, 8:16] = [215, 204, 190]
+    color[:, 16:] = [250, 240, 221]
+    patch = MouthPatch(region, color, np.ones(color.shape[:2], dtype=bool))
+    target = np.full_like(face, 230)
+
+    result, _ = compose_reconstructed_face(
+        target, silhouette, {'mask': mesh_mask, 'color': face}, mouth_patch=patch,
+    )
+
+    np.testing.assert_array_equal(result[region][:, :8], color[:, :8])
+    np.testing.assert_array_equal(result[49, 50], face[49, 50])
+    samples = np.array([[result[52, 50], result[52, 59], face[49, 50]]])
+    middle, peak, skin = cv2.cvtColor(samples.astype(np.float32) / 255, cv2.COLOR_RGB2Lab)[0, :, 0]
+    assert skin < middle < peak <= skin + 8.5
 
 
 @pytest.mark.parametrize('deep_notch', [False, True])
@@ -411,7 +475,7 @@ def test_only_occluded_destination_blocks_ray(protected_columns):
 
 
 def test_reconstruction_restores_occluders_after_blending_and_keeps_full_geometry(monkeypatch):
-    from morphalo.nodes.preprocess.utils import face_reconstruction_geometry as geometry
+    from morphalo.nodes.preprocess.utils import tddfa_geometry as geometry
 
     y, x = np.mgrid[:128, :128]
     image = np.stack((x, y, x + y), axis=-1).astype(np.uint8)
@@ -424,7 +488,8 @@ def test_reconstruction_restores_occluders_after_blending_and_keeps_full_geometr
     calls = []
 
     def warp(target, old_mask, new_mask, **kwargs):
-        assert old_mask is original and new_mask is inserted
+        np.testing.assert_array_equal(old_mask, original)
+        np.testing.assert_array_equal(new_mask, inserted)
         return actual_warp(target, old_mask, new_mask, **kwargs)
 
     def blend(background, face, visible_mask, **kwargs):
@@ -448,7 +513,7 @@ def test_reconstruction_restores_occluders_after_blending_and_keeps_full_geometr
 
 @pytest.mark.parametrize('fully_occluded', [False, True])
 def test_reconstruction_empty_and_full_occlusion_masks(fully_occluded):
-    from morphalo.nodes.preprocess.utils.face_reconstruction_geometry import compose_reconstructed_face
+    from morphalo.nodes.preprocess.utils.tddfa_geometry import compose_reconstructed_face
 
     y, x = np.mgrid[:128, :128]
     image = np.stack((x, y, x + y), axis=-1).astype(np.uint8)
@@ -476,7 +541,7 @@ def test_reconstruction_empty_and_full_occlusion_masks(fully_occluded):
 
 
 def test_occlusion_mask_shape_is_validated():
-    from morphalo.nodes.preprocess.utils.face_reconstruction_geometry import compose_reconstructed_face
+    from morphalo.nodes.preprocess.utils.tddfa_geometry import compose_reconstructed_face
 
     image = np.zeros((32, 32, 3), np.uint8)
     mask = np.ones((32, 32), bool)
@@ -485,50 +550,6 @@ def test_occlusion_mask_shape_is_validated():
         warp_face_background(image, mask, mask, face_span=32., occlusion_mask=invalid)
     with pytest.raises(ValueError, match='Occlusion mask'):
         compose_reconstructed_face(image, mask, {'mask': mask, 'color': image}, occlusion_mask=invalid)
-
-
-def test_face_color_transfer_ignores_mask_borders_and_occluder_colors():
-    from morphalo.nodes.preprocess.utils import face_reconstruction_geometry as geometry
-
-    y, x = np.mgrid[:128, :128]
-    original = (x - 64) ** 2 + (y - 64) ** 2 <= 35 ** 2
-    inserted = (x - 69) ** 2 + (y - 64) ** 2 <= 32 ** 2
-    protected = (x >= 60) & (x <= 65) & (y >= 70)
-    visible = inserted & ~protected
-    sampling = original & visible
-    size = 2 * geometry.COLOR_TRANSFER_BORDER_RADIUS_PX + 1
-    sampling = cv2.erode(sampling.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))) > 0
-    target = np.full((128, 128, 3), [80, 90, 100], np.uint8)
-    face = {'mask': inserted, 'color': np.full_like(target, [170, 130, 110])}
-    before = face['color'].copy()
-    clean, info = geometry.compose_reconstructed_face(target, original, face, occlusion_mask=protected, color_transfer=1.)
-    contaminated = target.copy()
-    contaminated[~sampling] = [250, 0, 240]
-    actual, _ = geometry.compose_reconstructed_face(contaminated, original, face, occlusion_mask=protected, color_transfer=1.)
-    # Well inside the pasted region, alpha is one: the original target border
-    # and occluder colors must have no effect on the corrected render.
-    core = cv2.erode(visible.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
-    assert np.any(core)
-    np.testing.assert_array_equal(actual[core], clean[core])
-    np.testing.assert_allclose(clean[core], np.broadcast_to([80, 90, 100], clean[core].shape), atol=1)
-    np.testing.assert_array_equal(actual[protected], contaminated[protected])
-    np.testing.assert_array_equal(face['color'], before)
-    assert info['color_transfer'] == {'applied': True, 'sample_pixels': int(sampling.sum())}
-
-
-def test_face_color_transfer_without_common_visible_samples_leaves_render_unchanged():
-    from morphalo.nodes.preprocess.utils.face_reconstruction_geometry import compose_reconstructed_face
-
-    y, x = np.mgrid[:128, :128]
-    original = (x - 60) ** 2 + (y - 64) ** 2 <= 30 ** 2
-    inserted = (x - 66) ** 2 + (y - 64) ** 2 <= 30 ** 2
-    protected = original & inserted
-    target = np.stack((x, y, x + y), axis=-1).astype(np.uint8)
-    face = {'mask': inserted, 'color': np.full_like(target, 180)}
-    expected, _ = compose_reconstructed_face(target, original, face, occlusion_mask=protected)
-    actual, metadata = compose_reconstructed_face(target, original, face, occlusion_mask=protected, color_transfer=1.)
-    np.testing.assert_array_equal(actual, expected)
-    assert metadata['color_transfer'] == {'applied': False, 'sample_pixels': 0}
 
 
 @pytest.mark.parametrize(('protected_x', 'blocked'), [(86, False), (84, True)])
@@ -606,7 +627,7 @@ def test_cubic_warp_widens_transition_to_prevent_folds(monkeypatch):
 
 @pytest.mark.parametrize('threshold', [0., 0.49, 0.5, 1.])
 def test_soft_protection_applied_once_after_full_face_paste(monkeypatch, threshold):
-    from morphalo.nodes.preprocess.utils import face_reconstruction_geometry as geometry
+    from morphalo.nodes.preprocess.utils import tddfa_geometry as geometry
 
     y, x = np.mgrid[:128, :128]
     target = np.full((128, 128, 3), 40, np.uint8)
@@ -641,7 +662,7 @@ def test_soft_protection_applied_once_after_full_face_paste(monkeypatch, thresho
 
 @pytest.mark.parametrize('value', [-0.1, 1.1, float('nan'), float('inf')])
 def test_composition_rejects_invalid_protection_values(value):
-    from morphalo.nodes.preprocess.utils.face_reconstruction_geometry import compose_reconstructed_face
+    from morphalo.nodes.preprocess.utils.tddfa_geometry import compose_reconstructed_face
 
     target = np.zeros((16, 16, 3), np.uint8)
     mask = np.ones((16, 16), bool)

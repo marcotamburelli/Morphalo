@@ -2,7 +2,10 @@ import pytest
 import numpy as np
 from PIL import Image
 
+from morphalo.core.paths import load_latest_output
 from morphalo.dag import DAG
+from morphalo.dag.runner import DAGRunner
+from morphalo.nodes import FileImage
 from morphalo.nodes.preprocess import BoxCrop, ImageLayerPlacement
 from morphalo.nodes.process import (
     ColorTint,
@@ -235,6 +238,45 @@ def test_color_tint_moves_pixels_toward_target_by_luminance(tmp_path):
         (199, 56, 113, 255),
         (255, 0, 0, 64),
     ]
+
+
+@pytest.mark.parametrize('mask_options, expected_colorize, expected_tint', [
+    ({}, [(128, 128, 128), (128, 112, 112), (128, 64, 64)],
+     [(128, 128, 128), (136, 120, 120), (160, 96, 96)]),
+    ({'reverted': True}, [(128, 64, 64), (128, 80, 80), (128, 128, 128)],
+     [(160, 96, 96), (152, 104, 104), (128, 128, 128)]),
+])
+def test_color_effects_accept_a_wired_soft_mask(
+    tmp_path, mask_options, expected_colorize, expected_tint,
+):
+    src = tmp_path / 'src.png'
+    Image.new('RGBA', (6, 1), (128, 128, 128, 64)).save(src)
+    mask_path = tmp_path / 'mask.png'
+    mask_image = Image.new('L', (3, 1))
+    mask_image.putdata([0, 64, 255])
+    mask_image.save(mask_path)
+    spec = {'params': {'color': '#ff0000', 'strength': 0.5}}
+
+    with DAG('masked_color_effects', out_dir=tmp_path) as dag:
+        image = FileImage(name='source', path=src)
+        mask = FileImage(name='effect_mask', path=mask_path)
+        colorize = LuminanceColorize(name='colorize', spec=spec)
+        tint = ColorTint(name='tint', spec=spec)
+        image >> colorize
+        image >> tint
+        mask >> colorize.mask(**mask_options)
+        mask >> tint.mask(**mask_options)
+
+    DAGRunner(dag).run()
+
+    for node, expected in ((colorize, expected_colorize), (tint, expected_tint)):
+        out = load_latest_output(tmp_path, node.id)
+        assert out['mask_image'] == str(mask_path)
+        assert out['output_size'] == [6, 1]
+        with Image.open(out['image']) as result:
+            assert [result.getpixel((x, 0)) for x in range(result.width)] == [
+                (*rgb, 64) for rgb in expected for _ in range(2)
+            ]
 
 
 def test_resize_image_resolves_percentages_against_input_axes(tmp_path):

@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from morphalo.dag import DAG
-from morphalo.nodes.preprocess import body_geometry_map as node_module
+from morphalo.nodes.preprocess import mhr_mannequin_render as node_module
 from morphalo.nodes.preprocess.utils import body_collision
 from morphalo.nodes.preprocess.utils import body_pose_fit
 from morphalo.nodes.preprocess.utils.body_pose_fit import (
@@ -1022,7 +1022,7 @@ def test_body_geometry_map_averages_all_size_channels_and_keeps_target_pose(
     asset = tmp_path / 'mock-weight'
     asset.touch()
     with DAG(name='test_body_geometry_map', out_dir=tmp_path):
-        node = node_module.BodyGeometryMap(
+        node = node_module.MHRMannequinRender(
             name='body',
             spec={
                 'model': {'checkpoint': str(asset), 'mhr_model_pt': str(asset)},

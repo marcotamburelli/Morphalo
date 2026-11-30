@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import cv2
 import numpy as np
+from PIL import Image
 
 
 # Width of the radial transition beyond the larger of the old/new silhouettes,
@@ -30,6 +33,105 @@ INSERT_EROSION_RADIUS_PX = 2
 # transition only; it must not alter the radial boundary correspondence.
 FEATHER_RADIUS_FRACTION = 0.025
 MIN_FEATHER_RADIUS_PX = 2
+
+
+def read_occlusion_threshold(params: dict, node_id: str) -> float:
+    """
+    Resolve the occlusion threshold for radial warp rays.
+
+    Parameters
+    ----------
+    params : dict
+        Resolved node parameters. ``occlusion_threshold`` defaults to ``0.0``.
+    node_id : str
+        Node identifier included in validation errors.
+
+    Returns
+    -------
+    float
+        Finite threshold in ``[0, 1]``. Warp rays are blocked when protection
+        at their eroded destination endpoint exceeds this value. The final
+        RGB blend uses the original protection alpha.
+
+    Raises
+    ------
+    ValueError
+        If the threshold cannot be converted to a float, is nonfinite, or is
+        outside ``[0, 1]``.
+    """
+    try:
+        threshold = float(params.get('occlusion_threshold', 0.0))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"'{node_id}': params.occlusion_threshold must be a number in [0, 1]"
+        ) from exc
+
+    if not np.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
+        raise ValueError(
+            f"'{node_id}': params.occlusion_threshold must be finite and in [0, 1]"
+        )
+
+    return threshold
+
+
+def load_face_occlusion(path: Path, shape: tuple[int, ...]) -> np.ndarray:
+    """
+    Load a target-space occlusion mask as continuous protection alpha.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        Mask image. White fully protects the original target pixels.
+    shape : tuple[int, ...]
+        Target image shape beginning with height and width. Resize differing
+        mask sizes with nearest neighbor to preserve their grayscale levels.
+
+    Returns
+    -------
+    numpy.ndarray
+        Float32 protection alpha with shape ``(H, W)`` and values in [0, 1].
+    """
+    with Image.open(path) as image:
+        mask = image.convert('L')
+        size = (shape[1], shape[0])
+
+        if mask.size != size:
+            mask = mask.resize(size, resample=Image.Resampling.NEAREST)
+
+        return np.asarray(mask, dtype=np.float32) / 255.0
+
+
+def restore_face_occlusion(
+    target: np.ndarray,
+    composite: np.ndarray,
+    occlusion: np.ndarray | None,
+) -> np.ndarray:
+    """
+    Restore foreground occluders from the unwarped target image.
+
+    Parameters
+    ----------
+    target : numpy.ndarray
+        Unwarped uint8 RGB target with shape ``(H, W, 3)``.
+    composite : numpy.ndarray
+        uint8 RGB composite in the same image frame, after face feathering.
+    occlusion : numpy.ndarray or None
+        Protection alpha with shape ``(H, W)`` and values in ``[0, 1]``.
+        A value of ``1`` restores the target pixel, ``0`` keeps the composite
+        pixel, and intermediate values blend the two.
+
+    Returns
+    -------
+    numpy.ndarray
+        RGB composite with the original foreground blended over it, rounded
+        to uint8. A value of ``None`` for ``occlusion`` returns ``composite``.
+    """
+    if occlusion is None:
+        return composite
+
+    alpha = occlusion[..., None]
+
+    return np.rint(alpha * target + (1.0 - alpha) * composite).astype(np.uint8)
 
 
 def compare_face_masks(
@@ -539,7 +641,8 @@ def warp_face_background(
     # C-B=D+width, width > D/2 keeps that derivative positive. Reserve one
     # extra pixel rather than allowing a zero-slope/folded sampling interval.
     max_contraction = max(0., float(np.max(original_radii - inserted_radii)))
-    max_transition_width = max(float(influence_radius), 0.5 * max_contraction + 1.)
+    max_transition_width = max(
+        float(influence_radius), 0.5 * max_contraction + 1.)
     padding = int(np.ceil(max_transition_width))
     height, width = image.shape[:2]
     min_x = max(0, int(x.min()) - padding - 1)
@@ -556,8 +659,10 @@ def warp_face_background(
     inserted_radius = np.interp(
         theta, angles, inserted_radii, period=2 * np.pi)
     delta = original_radius - inserted_radius
-    transition_width = np.maximum(influence_radius, 0.5 * np.maximum(delta, 0.) + 1.)
-    fixed_radius = np.maximum(original_radius, inserted_radius) + transition_width
+    transition_width = np.maximum(
+        influence_radius, 0.5 * np.maximum(delta, 0.) + 1.)
+    fixed_radius = np.maximum(
+        original_radius, inserted_radius) + transition_width
     transition_span = fixed_radius - inserted_radius
 
     # Inverse radial correspondence: t=0 at the fixed outer contour, t=1 at

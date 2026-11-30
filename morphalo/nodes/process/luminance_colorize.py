@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
@@ -5,7 +6,7 @@ from typing import Any, Dict, Optional, Union
 from PIL import Image
 
 from morphalo.core.paths import make_node_output_path
-from morphalo.dag import NodeRef
+from morphalo.dag import AttachmentSink, NodeRef
 from morphalo.nodes.common.config_resolve import SpecInput, resolve_spec
 from morphalo.nodes.common.io import write_json_sidecar
 from morphalo.nodes.preprocess.utils.color_ops import (colorize_by_luminance,
@@ -57,6 +58,11 @@ class LuminanceColorize(NodeRef):
     default : dict, optional
         Upstream image payload. Required only when ``path`` is omitted. The
         image path is resolved from ``image`` or ``path``.
+    mask : dict, optional
+        One mask image wired through ``.mask()``. Grayscale white applies the
+        configured effect, black keeps the original pixels, and gray blends
+        proportionally. Masks are resized to the image with nearest neighbor.
+        Use ``.mask(reverted=True)`` to invert the grayscale coverage.
 
     Outputs
     -------
@@ -67,6 +73,9 @@ class LuminanceColorize(NodeRef):
 
         ``image`` : str
             Path to the colorized PNG image.
+
+        ``mask_image`` : str, optional
+            Path to the supplied mask.
 
         ``input_size`` / ``output_size`` : list[int]
             Image size as ``[width, height]``. This transform preserves size.
@@ -90,6 +99,45 @@ class LuminanceColorize(NodeRef):
     path: Optional[Union[str, Path]] = None
     spec: SpecInput = field(default_factory=dict)
 
+    def mask(self, reverted: bool = False) -> AttachmentSink:
+        """
+        Declare an optional mask for the luminance colorization.
+
+        The upstream node supplies a single mask image through its ``image``
+        or ``path`` field. Use a mask in the input image's coordinate frame.
+        It is converted to 8-bit grayscale and resized to the input dimensions
+        with nearest-neighbor resampling when needed.
+
+        Parameters
+        ----------
+        reverted : bool, optional
+            If False (default), white has full coverage and black has zero
+            coverage. If True, invert each grayscale value as ``255 - value``
+            so black has full coverage. Gray values give partial coverage
+            in either polarity.
+
+        Returns
+        -------
+        AttachmentSink
+            Sink for a single mask image. Connect one mask per node.
+
+        Notes
+        -----
+        The effective RGB blend is ``strength * coverage``, with mask
+        coverage in ``[0, 1]``. The output retains the input image's alpha channel.
+
+        Examples
+        --------
+        Apply the effect to the black region of an upstream mask.
+
+        .. code-block:: python
+
+            image >> colorize
+            region_mask >> colorize.mask(reverted=True)
+        """
+        input_id = 'mask_reverted' if reverted else 'mask'
+        return AttachmentSink(name=f'{input_id}:{self.id}', target=self, input_id=input_id)
+
     def run(
         self,
         output_dir: str | Path,
@@ -106,13 +154,24 @@ class LuminanceColorize(NodeRef):
             input=input,
         )
 
-        img = Image.open(img_path)
-        input_width, input_height = img.size
-        colorized = colorize_by_luminance(
-            img,
-            color=cfg.color,
-            strength=cfg.strength,
-        )
+        payload = input or {}
+        reverted = payload.get('mask_reverted') is not None
+        if reverted and payload.get('mask') is not None:
+            raise ValueError(f"'{node_id}': wire only one mask to .mask()")
+
+        mask_key = 'mask_reverted' if reverted else 'mask'
+        mask_path = None
+        if payload.get(mask_key) is not None:
+            mask_path = resolve_single_image_path(
+                node_id=node_id, path=None, input=payload, input_key=mask_key,
+            )
+
+        with (Image.open(img_path) as img,
+              (Image.open(mask_path) if mask_path is not None else nullcontext()) as mask):
+            input_width, input_height = img.size
+            colorized = colorize_by_luminance(
+                img, color=cfg.color, strength=cfg.strength, mask=mask, reverted=reverted,
+            )
         out_width, out_height = colorized.size
 
         out_dir = Path(output_dir)
@@ -129,6 +188,7 @@ class LuminanceColorize(NodeRef):
             'node': self.op,
             'id': node_id,
             'input_image': str(img_path),
+            **({'mask_image': str(mask_path)} if mask_path is not None else {}),
             'image': str(out_path),
             'input_size': [int(input_width), int(input_height)],
             'output_size': [int(out_width), int(out_height)],

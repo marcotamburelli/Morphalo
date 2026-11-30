@@ -47,31 +47,37 @@ does not guarantee equivalence to RetinaFace plus the upstream 106-point model.
 `morphalo.cache.models` resolves assets and caches the constructed runtime.
 Rendering is implemented separately in Morphalo with a CPU Z-buffer and
 perspective-correct attribute interpolation in
-`morphalo.nodes.preprocess.utils.face_reconstruction_geometry`. The
-`FaceReconstruction` node orchestrates this workflow. No TensorFlow/MTCNN, RetinaFace,
+`morphalo.nodes.preprocess.utils.tddfa_geometry`. The
+`TDDFAFaceReconstruction` node orchestrates this workflow. No TensorFlow/MTCNN, RetinaFace,
 nvdiffrast, or compiled upstream renderer is required.
 
-Identity coefficients always come from the source mean. Expression and albedo
-may also come from that mean via `params.preserve` (default `[]`; accepted
-values: `expression`, `albedo`). Identity is implicit and is not listed as an
-option. Rotation, translation, and illumination always
-come from target. Neutral debug renders use the original studio lights and
-are distinct from the target-lit color render used for composition.
+Target coefficients provide the starting identity, expression, pose, and
+placement. Parameter `texture` defaults to `pixel`,
+which reprojects target RGB through corresponding triangles with a depth test
+on both meshes. Use `albedo` to render the target's inferred surface color
+under its inferred illumination.
 
-With target albedo, `params.color_transfer` can optionally match rendered Lab
-color statistics to the original target before feathering (range [0, 1], default
-0). Sampling uses the common mask interior, excludes occlusion and a two-pixel
-boundary margin, and reads the unwarped target. The resulting partial correction
-applies to all visible reconstructed-face pixels. Empty sample regions leave
-the render unchanged. Positive transfer with `preserve: ['albedo']` is rejected.
-Raw debug renders and decoded coefficients remain unmodified model outputs.
+Source slots declare transfer channels through the DAG wiring:
+
+```python
+face_refs >> reconstruction.source.add(['identity', 'jaw-span', 'color'], key='identity_refs')
+smile_ref >> reconstruction.source.add(['expression'], key='smile')
+```
+
+Each channel aggregates only its own views. `identity` and `expression` replace
+the corresponding target coefficients with source means. `jaw-span` fits the
+mandibular prior to the most frontal assigned view. `color` uses the median
+skin chroma across its views, sampling the central forehead with the nose
+bridge as fallback. Luminance, facial features, and protected pixels retain
+their rendered values during the Lab correction. An expression-only slot can
+supply the full set of references for a node.
 
 The node always returns an RGB composite. Conditioning maps belong to subsequent
 nodes. Diagnostics are disabled by default; `debug.save_debug: true` enables
 source/target/mixed renders, overlays, coefficients, and compressed geometry
 archives. Without diagnostics, sources are only regressed into coefficient
-vectors, the target is rendered only for visibility, and the transferred mesh
-is rendered in color without studio shading. Timing and CUDA memory statistics
+vectors and sampled for skin chroma when requested. Pixel mode rasterizes
+mesh correspondences and albedo mode renders vertex colors. Timing and CUDA memory statistics
 use the same helpers and metadata fields as img2img; processing time excludes
 model loading and includes every optional diagnostic file write. Diagnostic
 records (source/target/mixed renders, coefficient groups, geometry paths, and

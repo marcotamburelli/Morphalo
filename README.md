@@ -415,7 +415,7 @@ Root-level scripts:
 
 - `init_project.sh` – bootstrap local virtual environment
 - `fetch_media_pipe.sh` – download MediaPipe task models
-- `fetch_mhr.sh` – download the MHR TorchScript rig for `BodyGeometryMap`
+- `fetch_mhr.sh` – download the MHR TorchScript rig for `MHRMannequinRender`
 - `requirements.txt` – Python dependencies
 - `config.ini` – configuration
 
@@ -480,7 +480,7 @@ Helper scripts are provided:
 
 - MediaPipe models are placed under `~/models/mediapipe`.
 
-### BodyGeometryMap
+### MHRMannequinRender
 
 Run `./fetch_mhr.sh` to install the MHR v1.0.1 TorchScript rig at
 `~/models/mhr/mhr_model.pt`. Set `model.mhr_model_pt` to that path.
@@ -499,11 +499,11 @@ or more views of the same source person through a single attachment.
 
 ```python
 from morphalo.nodes import FileImage
-from morphalo.nodes.preprocess import BodyGeometryMap
+from morphalo.nodes.preprocess import MHRMannequinRender
 
 target = FileImage(name='pose', path='~/images/pose.png')
 sources = FileImage(name='body_views', path='~/images/body_views')
-body = BodyGeometryMap(
+body = MHRMannequinRender(
     name='mannequin',
     spec={'model': {'mhr_model_pt': '~/models/mhr/mhr_model.pt'}},
 )

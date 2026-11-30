@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from PIL import Image, ImageColor
+from PIL import Image, ImageColor, ImageOps
 from skimage.color import lab2rgb, rgb2lab
 
 
@@ -178,11 +178,29 @@ def _luminance(rgb: np.ndarray) -> np.ndarray:
     ) / 255.0
 
 
+def _masked_strength(
+    strength: float, mask: Image.Image | None, size: tuple[int, int],
+    *, reverted: bool,
+) -> float | np.ndarray:
+    """Weight the effect by grayscale mask coverage in the image frame."""
+    if mask is None:
+        return strength
+
+    coverage = mask.convert('L')
+    if coverage.size != size:
+        coverage = coverage.resize(size, resample=Image.Resampling.NEAREST)
+    if reverted:
+        coverage = ImageOps.invert(coverage)
+    return (np.asarray(coverage, dtype=np.float32)[..., None] / 255.0) * strength
+
+
 def colorize_by_luminance(
     img: Image.Image,
     *,
     color: tuple[int, int, int],
     strength: float,
+    mask: Image.Image | None = None,
+    reverted: bool = False,
 ) -> Image.Image:
     """
     Blend an image with a luminance-scaled target color.
@@ -196,6 +214,10 @@ def colorize_by_luminance(
     strength : float
         Blend amount in ``[0, 1]`` between the original RGB pixels and the
         luminance-colorized RGB pixels.
+    mask : Image.Image or None, optional
+        Grayscale coverage that multiplies the blend amount per pixel.
+    reverted : bool, optional
+        Invert mask coverage when a mask is supplied. Default is False.
 
     Returns
     -------
@@ -210,7 +232,8 @@ def colorize_by_luminance(
 
     luminance = _luminance(rgb)
     target = np.asarray(color, dtype=np.float32).reshape(1, 1, 3) * luminance
-    out_rgb = rgb * (1.0 - strength) + target * strength
+    amount = _masked_strength(strength, mask, src.size, reverted=reverted)
+    out_rgb = rgb * (1.0 - amount) + target * amount
     out = np.concatenate([out_rgb, alpha], axis=2)
     out = np.clip(np.rint(out), 0, 255).astype(np.uint8)
     return Image.fromarray(out, mode='RGBA')
@@ -221,6 +244,8 @@ def tint_by_luminance(
     *,
     color: tuple[int, int, int],
     strength: float,
+    mask: Image.Image | None = None,
+    reverted: bool = False,
 ) -> Image.Image:
     """
     Blend each pixel toward a target color using luminance-scaled strength.
@@ -234,6 +259,10 @@ def tint_by_luminance(
     strength : float
         Maximum blend amount in ``[0, 1]``. The per-pixel amount is
         ``luminance * strength``.
+    mask : Image.Image or None, optional
+        Grayscale coverage that multiplies the blend amount per pixel.
+    reverted : bool, optional
+        Invert mask coverage when a mask is supplied. Default is False.
 
     Returns
     -------
@@ -246,7 +275,7 @@ def tint_by_luminance(
     rgb = arr[..., :3]
     alpha = arr[..., 3:4]
 
-    amount = _luminance(rgb) * strength
+    amount = _luminance(rgb) * _masked_strength(strength, mask, src.size, reverted=reverted)
     target = np.asarray(color, dtype=np.float32).reshape(1, 1, 3)
     out_rgb = rgb * (1.0 - amount) + target * amount
     out = np.concatenate([out_rgb, alpha], axis=2)

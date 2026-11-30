@@ -9,7 +9,7 @@ def main() -> None:
     # Support direct execution from a checkout without an installed package.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from morphalo.cache.models import resolve_reconstruction_assets
-    from morphalo.nodes.preprocess.face_reconstruction import ASSET_REPOSITORY
+    from morphalo.nodes.preprocess.tddfa_face_reconstruction import ASSET_REPOSITORY
 
     parser = ArgumentParser(description=__doc__)
     parser.add_argument(

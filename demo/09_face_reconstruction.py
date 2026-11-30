@@ -7,8 +7,8 @@ the reconstructed face with its surroundings.
 
 Conceptual graph
 ----------------
-Target image -----------------------> FaceReconstruction -> RGB composite
-Source views -----------------------> FaceReconstruction.source()    |
+Target image -----------------------> TDDFAFaceReconstruction -> RGB composite
+Source views -----------------------> source.add(['identity'])       |
                                                                      v
 RGB composite ---------------------> ImgAuxMap(depth_midas) -> ControlNet
 RGB composite -----------------------------------------------------> Img2Img
@@ -41,7 +41,7 @@ from pathlib import Path
 
 from morphalo.dag import DAG
 from morphalo.nodes import FileImage, Img2Img, Prompt
-from morphalo.nodes.preprocess import FaceReconstruction, ImgAuxMap
+from morphalo.nodes.preprocess import TDDFAFaceReconstruction, ImgAuxMap
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,8 +52,9 @@ with DAG(
 ):
     target = FileImage(name='target', path='~/images/generated_2.png')
     sources = FileImage(name='sources', path='~/images/face_x')
+    expression = FileImage(name='expression', path='~/images/zzz_1.jpg')
 
-    reconstruction = FaceReconstruction(
+    reconstruction = TDDFAFaceReconstruction(
         name='reconstruction',
         spec={
             'model': {
@@ -61,15 +62,20 @@ with DAG(
                 'face_landmarker_task': '~/models/mediapipe/face_landmarker.task',
             },
             'params': {
-                # Identity is automatic. Optionally preserve expression/albedo.
-                'preserve': [],
-                'color_transfer': 1.0,
+                'texture': 'pixel',
             },
             'debug': {'save_debug': True},
         },
     )
     target >> reconstruction
-    sources >> reconstruction.source()
+    sources >> reconstruction.source.add(
+        ['identity', 'jaw-span'],
+        key='identity_refs'
+    )
+    expression >> reconstruction.source.add(
+        ['expression'],
+        key='expression_refs'
+    )
 
     depth = ImgAuxMap(
         name='depth',
@@ -102,7 +108,7 @@ with DAG(
             },
             'params': {
                 'steps': 30,
-                'cfg': 5.0,
+                'cfg': 3.0,
                 'strength': 0.3,
                 'long_side': 1024,
             },
@@ -114,13 +120,13 @@ with DAG(
         subfolder='sdxl_models',
         weight_name='ip-adapter-plus_sdxl_vit-h.bin',
         # one value per reference image (matches STYLE_REFS length)
-        scale=0.7,
+        scale=0.5,
         key='style',
     )
     # The composite supplies both the init image and its depth conditioning.
     reconstruction >> depth >> out.controlnet.add(
         'diffusers/controlnet-depth-sdxl-1.0',
-        conditioning_scale=1.0,
+        conditioning_scale=0.75,
         key='depth',
     )
     reconstruction >> out
