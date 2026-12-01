@@ -1,9 +1,11 @@
 """
-MHR body reconstruction and proportion transfer demo.
+MHR body reconstruction, proportion transfer, and outfit rendering demo.
 
 This example renders two mannequins in the pose and camera frame of the target
 image. The first uses the target's own proportions. The second uses the mean
 proportions estimated from reference photos of another person.
+The dressing graph colors a mannequin using garment maps, then uses the
+colored render as the initial image for SDXL Img2Img.
 
 Conceptual graph
 ----------------
@@ -11,11 +13,14 @@ Target image -----> MHRMannequinRender (target_body) -> RGBA PNG
 Target image -----> MHRMannequinRender (transferred_body) -> RGBA PNG
 Reference views --> transferred_body.source()
 
+Target image + reference views + garment maps --> dressed_body --> Img2Img
+
 How to run
 ----------
 Set the input image paths. From the repository root, run:
 
     ./bin/run_dag.sh demo.10_body_geometry_map --dag body_geometry_map
+    ./bin/run_dag.sh demo.10_body_geometry_map --dag body_geometry_map_dress
 
 Inputs (local paths)
 --------------------
@@ -33,22 +38,30 @@ Inputs (local paths)
   align the limbs using MediaPipe joint positions and relative depth order.
   Set ``params.split_pose_detection`` to ``True`` to redetect the upper and
   lower body in overlapping crops before fitting.
+- Dressing graph: provide the four garment PNGs below and the local
+  Juggernaut XL checkpoint. Use a white headless silhouette on black, gray
+  for garment coverage, and pure green (``#00FF00``) for the 12 landmarks.
 
 Outputs
 -------
 The two RGBA PNGs are saved under ``outputs/body_geometry_map``. Both have a
 transparent background by default. Set ``params.long_side`` to resize the
-base canvas proportionally to the target. The canvas expands around any
-overflowing mesh unless ``params.fit_canvas`` is set to ``False``.
+base canvas proportionally to the target. By default, ``params.canvas_ops``
+is ``['fit_canvas']`` and expands the canvas around the mesh. Use ``[]``
+for target-size output, ``['trim']`` for a tight crop of the mesh visible
+in the target frame, or ``['fit_canvas', 'trim']`` for a tight crop of the
+full mannequin.
 Set ``background_color`` to an RGB color to render on an opaque background.
 The debug folders contain a ``pose_overlay.png`` comparing the rendered
 skeleton with the target landmarks.
+The dressing graph writes the colored mannequin and SDXL result to
+``outputs/body_geometry_map/dressed_body`` and ``outputs/body_geometry_map/outfit``.
 """
 
 from pathlib import Path
 
 from morphalo.dag import DAG
-from morphalo.nodes import FileImage
+from morphalo.nodes import FileImage, Img2Img
 from morphalo.nodes.preprocess import MHRMannequinRender
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +69,12 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET_IMG = '~/images/init_img_4.png'
 
 SOURCE_VIEWS = '~/images/body_x'
+
+MAP_SHIRT_FRONT = '~/images/map_shirt_front.png'
+MAP_SHIRT_BACK = '~/images/map_shirt_back.png'
+MAP_TROUSERS = '~/images/map_trousers.png'
+MAP_SHOES = '~/images/map_shoes.png'
+
 
 BODY_SPEC = {
     'model': {
@@ -100,3 +119,59 @@ with DAG(
     )
     target >> transferred_body
     references >> transferred_body.source()
+
+
+with DAG(
+    name='body_geometry_map_dress',
+    out_dir=ROOT / 'outputs' / 'body_geometry_map',
+):
+    dress_target = FileImage(name='target', path=TARGET_IMG)
+    dress_references = FileImage(name='references', path=SOURCE_VIEWS)
+    shirt_front = FileImage(name='shirt_front', path=MAP_SHIRT_FRONT)
+    shirt_back = FileImage(name='shirt_back', path=MAP_SHIRT_BACK)
+    trousers = FileImage(name='trousers', path=MAP_TROUSERS)
+    shoes = FileImage(name='shoes', path=MAP_SHOES)
+
+    dressed_body = MHRMannequinRender(
+        name='dressed_body',
+        spec={
+            **BODY_SPEC,
+            'params': {
+                **BODY_SPEC['params'],
+                'body_color': '#f8e5cb',
+                'background_color': '#eeeeee',
+            },
+        },
+    )
+    dress_target >> dressed_body
+    dress_references >> dressed_body.source()
+    shoes >> dressed_body.maps.add(depth=0, side='both', color='#f5f5f0')
+    trousers >> dressed_body.maps.add(depth=1, side='both', color='#353840')
+    shirt_front >> dressed_body.maps.add(
+        depth=2, side='front', color='#93394f')
+    shirt_back >> dressed_body.maps.add(depth=2, side='back', color='#93394f')
+
+    outfit = Img2Img(
+        name='outfit',
+        spec={
+            'model': {
+                'path': '~/models/juggernaut/juggernautXL_ragnarokBy.safetensors',
+                'device': 'cuda',
+                'dtype': 'bf16',
+            },
+            'prompt': [
+                'Full-body studio photograph of a person in the same pose and framing.',
+                'A burgundy short-sleeve cotton T-shirt, charcoal trousers and off-white sneakers.',
+                'Natural garment fit, realistic fabric folds, soft light, light gray backdrop.',
+            ],
+            'negative_prompt': ['mannequin, plastic skin, blurry fabric, cropped feet'],
+            'params': {
+                'steps': 30,
+                'cfg': 5.0,
+                'strength': 0.45,
+                'long_side': 1024,
+            },
+            'seed': 12345,
+        },
+    )
+    dressed_body >> outfit

@@ -512,10 +512,13 @@ sources >> body.source()
 ```
 
 The output `image` is a PNG with an opaque mannequin and transparent
-background. By default, the target canvas expands on any side the projected
-mesh overflows, with a margin of 3% of the projected mannequin height.
-Set `params.fit_canvas` to `False` for target-size output. The `canvas_padding`
-left and top values give the original target's origin in the expanded PNG.
+background. By default, `params.canvas_ops` is `['fit_canvas']`, which expands
+the canvas on overflowing sides and adds a margin of 3% of the projected
+mannequin height on those sides. Use `[]` for target-size output, `['trim']`
+for a tight crop of the mesh visible within the target frame, or
+`['fit_canvas', 'trim']` for a tight crop of the full mannequin.
+`canvas_padding` gives the expansion in pixels. When trimming is enabled,
+`canvas_trim_bbox` gives the crop rectangle in the padded canvas.
 Set `params.body_color` to customize the mannequin or
 `params.background_color` to fill the background before passing the image to an
 RGB annotator such as `ImgAuxMap`. Both accept hex RGB colors and CSS color names.

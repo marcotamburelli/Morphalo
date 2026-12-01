@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -718,13 +720,13 @@ def test_body_render_keeps_the_nearest_surface_and_transparent_background():
     # Two triangles cover the same pixels with opposing normals and depths.
     near = np.array(((-2, -2, 2), (-2, 3, 2), (3, -2, 2)), dtype=np.float32)
     vertices = np.concatenate((near, near * 2))
-    faces = np.array(((0, 1, 2), (3, 5, 4)))
+    triangles = np.array(((0, 1, 2), (3, 5, 4)))
     params = dict(width=20, height=20, focal=8, body_color=(200, 200, 200), background_color=None)
-    output = np.array(render_body(vertices, faces, **params))
-    front_only = np.array(render_body(vertices, faces[:1], **params))
-    back_only = np.array(render_body(vertices, faces[1:], **params))
+    output = np.array(render_body(vertices, triangles, **params))
+    front_only = np.array(render_body(vertices, triangles[:1], **params))
+    back_only = np.array(render_body(vertices, triangles[1:], **params))
     np.testing.assert_array_equal(output, front_only)
-    np.testing.assert_array_equal(output, np.array(render_body(vertices, faces[::-1], **params)))
+    np.testing.assert_array_equal(output, np.array(render_body(vertices, triangles[::-1], **params)))
     assert output[10, 10, 0] > back_only[10, 10, 0]
     assert tuple(output[0, 0]) == (0, 0, 0, 0)
     assert output[10, 10, 3] == 255
@@ -732,13 +734,13 @@ def test_body_render_keeps_the_nearest_surface_and_transparent_background():
 
 def test_body_canvas_expands_overflowing_edges_at_the_original_scale():
     vertices = np.array(((0, -14, 1), (-11, 0, 1), (2, 5, 1)), dtype=np.float32)
-    faces = np.array(((0, 1, 2),))
+    triangles = np.array(((0, 1, 2),))
     frame = {'width': 20, 'height': 20, 'focal': 1}
     colors = {'body_color': (180, 180, 180), 'background_color': None}
 
-    padding = fit_body_canvas(vertices, faces, **frame)
-    narrow = render_body(vertices, faces, **frame, **colors)
-    expanded = render_body(vertices, faces, **frame, **colors, padding=padding)
+    padding = fit_body_canvas(vertices, triangles, **frame)
+    narrow = render_body(vertices, triangles, **frame, **colors)
+    expanded = render_body(vertices, triangles, **frame, **colors, padding=padding)
 
     assert padding == (2, 5, 0, 0)
     assert expanded.size == (22, 25)
@@ -747,7 +749,7 @@ def test_body_canvas_expands_overflowing_edges_at_the_original_scale():
         np.array(expanded.crop((2, 5, 22, 25))),
         np.array(narrow),
     )
-    assert fit_body_canvas(vertices * (0.5, 0.5, 1), faces, **frame) == (0, 0, 0, 0)
+    assert fit_body_canvas(vertices * (0.5, 0.5, 1), triangles, **frame) == (0, 0, 0, 0)
 
 
 @pytest.mark.parametrize(
@@ -961,19 +963,93 @@ def test_body_geometry_map_rejects_invalid_long_side(value):
         node_module._read_cfg(spec, 'body')
 
 
+@pytest.mark.parametrize('params', [
+    {'fit_canvas': False},
+    {'canvas_ops': 'trim'},
+    {'canvas_ops': ['unknown']},
+    {'canvas_ops': [True]},
+])
+def test_body_geometry_map_rejects_invalid_canvas_options(params):
+    spec = {'model': {'mhr_model_pt': 'rig.pt'}, 'params': params}
+
+    with pytest.raises(ValueError, match='params.canvas_ops'):
+        node_module._read_cfg(spec, 'body')
+
+
+@pytest.mark.parametrize('background', [None, '#ff6600'])
+@pytest.mark.parametrize(('ops', 'padding', 'trim_bbox'), [
+    (None, (2, 5, 0, 0), None),
+    ([], (0, 0, 0, 0), None),
+    (['trim'], (0, 0, 0, 0), (0, 0, 13, 16)),
+    (['fit_canvas'], (2, 5, 0, 0), None),
+    (['trim', 'fit_canvas'], (2, 5, 0, 0), (1, 1, 15, 21)),
+])
+def test_body_geometry_map_canvas_operations(tmp_path, monkeypatch, ops, padding, trim_bbox, background):
+    vertices = np.array(((0, -14, 1), (-11, 0, 1), (2, 5, 1)), dtype=np.float32)
+    triangles = np.array(((0, 1, 2),))
+    target_path = tmp_path / 'target.png'
+    Image.new('RGB', (20, 20)).save(target_path)
+    asset = tmp_path / 'rig.pt'
+    asset.touch()
+
+    estimate = SimpleNamespace(proportions=None, focal_length=1)
+    runtime = SimpleNamespace(
+        estimate=lambda *_: estimate,
+        mesh=lambda *_, **__: vertices,
+        faces=triangles,
+    )
+    monkeypatch.setattr(node_module, 'get_instanthmr_model', lambda **_: runtime)
+    monkeypatch.setattr(node_module, 'get_yolo', lambda **_: None)
+    monkeypatch.setattr(node_module, '_person_bbox', lambda *_: (0, 0, 20, 20))
+    monkeypatch.setattr(node_module, 'project_body_joints', lambda **_: None)
+    overlay = MagicMock(side_effect=lambda image, *_, **__: image)
+    monkeypatch.setattr(node_module, 'draw_body_pose_overlay', overlay)
+
+    params = {'background_color': background}
+    if ops is not None:
+        params['canvas_ops'] = ops
+
+    with DAG('canvas_ops', out_dir=tmp_path):
+        body = node_module.MHRMannequinRender(name='body', spec={
+            'model': {'checkpoint': str(asset), 'mhr_model_pt': str(asset)},
+            'params': params,
+            'debug': {'save_debug': True},
+        })
+
+    result = body.run(tmp_path, {'default': {'image': target_path}})
+    expected = render_body(
+        vertices, triangles, width=20, height=20, focal=1, padding=padding,
+        body_color=(184, 184, 184), background_color=(255, 102, 0) if background else None,
+    )
+    left, top = 0, 0
+    expected_ops = ['fit_canvas'] if ops is None else ops
+    if trim_bbox is not None:
+        left, top = trim_bbox[:2]
+        expected = expected.crop(trim_bbox)
+
+    with Image.open(result['image']) as actual:
+        np.testing.assert_array_equal(np.array(actual), np.array(expected))
+    assert overlay.call_args.kwargs['offset'] == (padding[0] - left, padding[1] - top)
+    card = json.loads(Path(result['metadata']).read_text())
+    assert card['canvas_ops'] == sorted(expected_ops)
+    assert card['canvas_padding'] == dict(zip(('left', 'top', 'right', 'bottom'), padding))
+    assert card['canvas_trim_bbox'] == (list(trim_bbox) if trim_bbox is not None else None)
+
+
+@pytest.mark.parametrize('with_maps', [False, True])
 @pytest.mark.parametrize(
     ('params', 'deformed', 'target_size', 'output_size', 'padding'),
     [
         ({}, False, (20, 20), (24, 24), (0, 0, 4, 4)),
-        ({'gender': 'f', 'chest_volume': 0.25, 'fit_canvas': False}, True,
+        ({'gender': 'f', 'chest_volume': 0.25, 'canvas_ops': []}, True,
          (20, 20), (20, 20), (0, 0, 0, 0)),
-        ({'long_side': 10, 'fit_canvas': False}, False, (20, 13), (10, 6), (0, 0, 0, 0)),
+        ({'long_side': 10, 'canvas_ops': []}, False, (20, 13), (10, 6), (0, 0, 0, 0)),
         ({'long_side': 10}, False, (20, 13), (13, 13), (0, 2, 3, 5)),
-        ({'long_side': 32, 'fit_canvas': False}, False, (11, 20), (18, 32), (0, 0, 0, 0)),
+        ({'long_side': 32, 'canvas_ops': []}, False, (11, 20), (18, 32), (0, 0, 0, 0)),
     ],
 )
 def test_body_geometry_map_averages_all_size_channels_and_keeps_target_pose(
-    tmp_path, monkeypatch, params, deformed, target_size, output_size, padding,
+    tmp_path, monkeypatch, params, deformed, target_size, output_size, padding, with_maps,
 ):
     def estimate(rgb, bbox):
         value = float(rgb[0, 0, 0])
@@ -1021,6 +1097,8 @@ def test_body_geometry_map_averages_all_size_channels_and_keeps_target_pose(
         Image.new('RGB', target_size, (value, 0, 0)).save(path)
     asset = tmp_path / 'mock-weight'
     asset.touch()
+    inputs = {'default': {'image': target}, 'source': {'images': [first, second]}}
+    expected_maps = []
     with DAG(name='test_body_geometry_map', out_dir=tmp_path):
         node = node_module.MHRMannequinRender(
             name='body',
@@ -1029,8 +1107,24 @@ def test_body_geometry_map_averages_all_size_channels_and_keeps_target_pose(
                 'params': {'background_color': 'navy', **params},
             },
         )
+        if with_maps:
+            outer = node.maps.add(depth=2, side='front', color='red', key='shirt')
+            inner = node.maps.add(depth=0, side='both', color='blue', key='trousers')
+            inputs[outer.input_id] = {'image': first}
+            inputs[inner.input_id] = {'image': second}
+            expected_maps = [
+                {'key': 'trousers', 'image': str(second), 'side': 'both', 'depth': 0,
+                 'color': [0, 0, 255]},
+                {'key': 'shirt', 'image': str(first), 'side': 'front', 'depth': 2,
+                 'color': [255, 0, 0]},
+            ]
 
-    result = node.run(tmp_path, {'default': {'image': target}, 'source': {'images': [first, second]}})
+    triangle_colors = MagicMock(return_value=np.array(((255, 0, 0),), dtype=np.uint8))
+    monkeypatch.setattr(node_module, 'body_map_triangle_colors', triangle_colors)
+    result = node.run(tmp_path, inputs)
+    assert triangle_colors.call_count == int(with_maps)
+    assert result['body_maps'] == expected_maps
+    assert json.loads(Path(result['metadata']).read_text())['body_maps'] == expected_maps
     assert result['source_images'] == [str(first), str(second)]
     assert result['canvas_padding'] == dict(zip(('left', 'top', 'right', 'bottom'), padding))
     with Image.open(result['image']) as image:

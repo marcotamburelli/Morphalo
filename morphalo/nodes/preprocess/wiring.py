@@ -6,9 +6,11 @@ Bundles resolve the payloads supplied to those inputs at runtime.
 """
 
 from dataclasses import dataclass
+from numbers import Integral
 from pathlib import Path
 
 from morphalo.dag import AttachmentSink, NodeRef
+from morphalo.nodes.preprocess.utils.color_ops import parse_color
 from morphalo.nodes.sdxl_resolve import resolve_image_paths
 
 
@@ -241,3 +243,211 @@ class FaceSourceBundle:
 
             for path in paths:
                 self.views.setdefault(path, set()).update(spec.channels)
+
+
+@dataclass(frozen=True)
+class BodyMapSpec:
+    """
+    Describe a coverage map slot on a mannequin render node.
+
+    Attributes
+    ----------
+    key : str
+        Slot identifier, unique within the owning node.
+    depth : int
+        Paint order. Higher values take precedence where coverage overlaps.
+    side : str
+        Projection mode, one of ``'front'``, ``'back'``, or ``'both'``.
+    color : tuple[int, int, int]
+        Render color as three RGB components in the range [0, 255].
+    """
+
+    key: str
+    depth: int
+    side: str
+    color: tuple[int, int, int]
+
+    @property
+    def input_id(self) -> str:
+        """Return the DAG input identifier, of the form ``body_map:<key>``."""
+        return f'body_map:{self.key}'
+
+
+class BodyMapRegistry:
+    """
+    Registry for coverage maps associated with a mannequin render node.
+
+    Access the registry through ``body.maps``. During DAG construction,
+    :meth:`add` declares a slot and returns an attachment sink for an
+    upstream image provider. At runtime, :class:`BodyMapBundle` resolves
+    the declared slots and orders them for rendering.
+
+    Parameters
+    ----------
+    owner : NodeRef
+        DAG node that receives the declared map inputs.
+
+    Attributes
+    ----------
+    specs : tuple[BodyMapSpec, ...]
+        Snapshot of the registered slots in declaration order, used to
+        build the runtime bundle.
+    """
+
+    def __init__(self, owner: NodeRef):
+        self._owner = owner
+        self._specs: dict[str, BodyMapSpec] = {}
+        self._counter = 0
+
+    @property
+    def specs(self) -> tuple[BodyMapSpec, ...]:
+        """Return the registered slots in declaration order."""
+        return tuple(self._specs.values())
+
+    def add(
+        self,
+        *,
+        depth: int,
+        side: str,
+        color: str | tuple[int, int, int] | list[int],
+        key: str | None = None,
+    ) -> AttachmentSink:
+        """
+        Declare a coverage map slot and return its attachment sink.
+
+        Connect an upstream provider, such as ``FileImage``, with ``>>``.
+        Each slot receives one image under ``body_map:<key>``. Use a
+        headless white body silhouette on black, with 12 green landmark
+        blobs (``#00FF00``) at the shoulders, elbows, wrists, hips, knees,
+        and ankles. Gray or other colors mark the area to paint.
+        The renderer aligns this area to the mannequin mesh and applies
+        the supplied render color to the covered triangles.
+
+        Parameters
+        ----------
+        depth : int
+            Layer priority. Maps are applied in ascending depth order.
+            Where maps cover the same triangle, the highest depth wins.
+            At equal depth, the last declared slot takes precedence.
+        side : {'front', 'back', 'both'}
+            View used to project the coverage onto the mesh. Use
+            ``'front'`` for a front template or ``'back'`` for a rear
+            template. Use ``'both'`` with a single front template to paint
+            the front and apply its horizontal mirror to the rear,
+            keeping details on the same anatomical side.
+        color : str or tuple[int, int, int] or list[int]
+            Base render color for the covered area, supplied as a color
+            name, a hex string, or three RGB integers in the range [0, 255].
+            For example, a gray area in the template can render as navy.
+        key : str or None, optional
+            Unique slot identifier within the node. A supplied key must
+            be nonempty and free of leading or trailing whitespace. With
+            ``None`` (the default), generate incremental keys such as
+            ``'map1'`` and ``'map2'``, skipping keys already in use.
+
+        Returns
+        -------
+        AttachmentSink
+            Sink bound to the owning node and the slot's ``body_map:<key>``
+            input.
+
+        Raises
+        ------
+        ValueError
+            If depth is a boolean or any other non-integer value, if
+            the side or color is invalid, or if the supplied key has
+            an invalid type or format or is already in use.
+
+        Examples
+        --------
+        Use a single trouser template for both views and a separate front
+        map for a shirt that takes precedence at the waistband.
+
+        .. code-block:: python
+
+            trousers >> body.maps.add(
+                depth=0, side='both', color='#353840', key='trousers',
+            )
+            shirt_front >> body.maps.add(
+                depth=1, side='front', color='#93394f', key='shirt_front',
+            )
+        """
+        node_id = self._owner.id
+
+        if not isinstance(depth, Integral) or isinstance(depth, bool):
+            raise ValueError(f"'{node_id}': body map depth must be an integer")
+
+        if side not in ('front', 'back', 'both'):
+            raise ValueError(f"'{node_id}': body map side must be front, back, or both")
+
+        rgb = parse_color(color, node_id=f'{node_id}: body map color')
+
+        if key is None:
+            while key is None or key in self._specs:
+                self._counter += 1
+                key = f'map{self._counter}'
+        elif not isinstance(key, str) or not key.strip() or key.strip() != key:
+            raise ValueError(f"'{node_id}': invalid body map key {key!r}")
+        elif key in self._specs:
+            raise ValueError(f"'{node_id}': duplicate body map key {key!r}")
+
+        spec = BodyMapSpec(key, int(depth), side, rgb)
+        self._specs[key] = spec
+
+        return AttachmentSink(name=spec.input_id, target=self._owner, input_id=spec.input_id)
+
+
+class BodyMapBundle:
+    """
+    Runtime bundle of resolved image paths and their map settings.
+
+    Each declared slot is resolved independently, allowing the same image
+    to be used with different settings. An empty registry gives an empty
+    bundle and the mannequin renders with its base body color.
+
+    Parameters
+    ----------
+    specs : tuple[BodyMapSpec, ...]
+        Registered slots from :attr:`BodyMapRegistry.specs` in declaration
+        order.
+    node_id : str
+        Identifier of the owning node, included in errors.
+    input : dict or None
+        Runtime DAG inputs keyed by input identifier. Each declared slot
+        requires a payload resolving to exactly one image path under
+        ``image``, ``images``, or ``path``.
+
+    Attributes
+    ----------
+    layers : list[tuple[BodyMapSpec, pathlib.Path]]
+        Map settings and resolved paths in ascending depth order, with
+        declaration order preserved for equal depths.
+
+    Raises
+    ------
+    ValueError
+        If a declared slot fails to resolve to exactly one image path.
+    FileNotFoundError
+        If a supplied path does not point to an existing file.
+    """
+
+    def __init__(
+        self,
+        specs: tuple[BodyMapSpec, ...],
+        *,
+        node_id: str,
+        input: dict | None,
+    ):
+        self.layers: list[tuple[BodyMapSpec, Path]] = []
+
+        for spec in sorted(specs, key=lambda spec: spec.depth):
+            paths = resolve_image_paths(
+                node_id=node_id, path=None, input=input, input_key=spec.input_id,
+            )
+
+            if len(paths) != 1:
+                raise ValueError(
+                    f"'{node_id}': {spec.input_id} requires exactly one image"
+                )
+
+            self.layers.append((spec, paths[0]))

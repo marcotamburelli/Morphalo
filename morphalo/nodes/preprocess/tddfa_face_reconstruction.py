@@ -229,36 +229,44 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
     Reconstruct a target face using independently wired 3DDFA-V3 references.
 
     The default input supplies the target image. Use ``source.add()`` to assign
-    one or more references to identity, expression, skin chroma, or jaw span.
+    one or more references to identity, expression, skin chroma, or jaw span,
+    and :meth:`occlusion` to protect pixels in the target frame.
     Each channel uses only its own references. Identity and expression come
     from the target when their channels have no usable views. The target also
-    supplies pose, placement, and illumination.
+    supplies rotation, translation, albedo, and illumination.
 
-    MediaPipe supplies five landmarks to the 3DDFA-V3 alignment routine.
-    A ResNet-50 regresses the morphable-model parameters from the aligned
-    224-by-224 RGB crop. Appearance comes from reprojected target pixels
-    by default, or from target albedo rendered under target illumination.
+    The 3DDFA-V3 alignment routine uses five points derived from MediaPipe
+    landmarks. A ResNet-50 regresses the morphable-model parameters from the
+    aligned 224-by-224 RGB crop. Appearance comes from reprojected target
+    pixels by default, or from target albedo rendered under target illumination.
 
     The output is an RGB reconstruction composite. Subsequent nodes can use
     it directly or derive conditioning maps from it.
 
     Processing flow
     ---------------
-    1. Align and reconstruct the target to obtain destination pose, placement,
-       illumination, and the original face silhouette.
-    2. Resolve keyed source slots and detect each distinct image once.
-       Average identity and expression independently in the shared model
-       basis. Select a jaw reference and sample chroma from their own views.
-    3. Match the mixed face's projected forehead-to-chin length around its eye
-       center when it differs from the target by more than 5%. Reproject target
-       pixels through corresponding triangles or render target albedo on the
-       mixed mesh. Reproject visible mouth interiors from an expression
-       reference or from the target when it supplies the expression.
-       Optionally transfer source skin chroma. Radially deform the
-       original silhouette beneath the eroded replacement silhouette and
-       feather the face onto the warped background.
-    4. Save the composite and JSON card. When debug is enabled, also save
-       separate source, target, and mixed reconstructions with numeric geometry.
+    1. Resolve the target, keyed source slots, and optional occlusion mask.
+       Merge channel assignments for repeated source paths.
+    2. Load the target and any protection mask. Detect and align the largest
+       target face, then infer and decode its 3DDFA-V3 coefficients.
+    3. Detect one face per distinct source path. Average identity and
+       expression independently, collect skin chroma from color references,
+       and select the most frontal jaw-span reference if available.
+    4. Decode the mixed face using the target and transferred coefficients.
+       Apply a jaw-span prior if the reference fit succeeds. Match the
+       projected forehead-to-chin length around the mean of the mixed eye
+       corners when the length differs from the target by more than 5%.
+    5. Reproject visible target pixels or render target albedo under target
+       lighting, according to ``params.texture``. Apply source skin chroma
+       when a usable sample and visible skin correspondence are available.
+       For an open mouth, try expression references in order of pose
+       proximity to the target. Use target RGB when the expression comes
+       from the target. Fill any opening without usable donor pixels.
+    6. Radially warp the original silhouette beneath the eroded replacement,
+       feather the reconstructed face onto the warped background, and restore
+       protected target pixels using the optional occlusion alpha.
+    7. Save the RGB composite and JSON card. In debug mode, also save
+       source, target, and mixed reconstructions with numeric geometry.
 
     Parameters
     ----------
@@ -273,7 +281,7 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
 
         ``model`` : dict
             ``face_landmarker_task`` : str
-                Required MediaPipe Face Landmarker task path.
+                Required path to a local MediaPipe Face Landmarker task.
 
             ``device`` : str, optional
                 Torch device for coefficient inference and mesh decoding.
@@ -282,7 +290,9 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
 
             ``id`` : str, optional
                 Asset dataset repository. Default: ``'Zidu-Wang/3DDFA-V3'``.
-                Alternatives must provide compatible files under ``assets/``.
+                Alternatives must provide compatible versions of
+                ``assets/net_recon.pth``, ``assets/face_model.npy``, and
+                ``assets/similarity_Lm3D_all.mat``.
 
             ``revision`` : str, optional
                 Dataset revision. Default: ``'main'``.
@@ -295,47 +305,57 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
                 With ``'pixel'`` (default), reproject target RGB using corresponding
                 mesh triangles and camera depths. Where no visible correspondence
                 is available, use target RGB at that destination. With
-                ``'albedo'``, render inferred target albedo and lighting.
+                ``'albedo'``, render the mixed mesh using target albedo and
+                illumination. Both modes support skin chroma transfer and
+                mouth-interior reprojection.
 
             ``occlusion_threshold`` : float, optional
-                Threshold for blocking radial warp directions. Range: [0, 1].
-                Default: 0. A ray is blocked only if the mask value at its
-                eroded-new-face endpoint is strictly greater than this value.
-                Zero blocks any nonblack sample, including soft edges; 0.5
-                blocks values above half intensity; 1 blocks no directions.
-                Raise this value if mask smoothing blocks too many directions.
-                This never thresholds the final protection alpha.
+                Threshold in [0, 1] for blocking radial warp directions.
+                A ray is blocked when the protection value at its eroded
+                destination endpoint strictly exceeds the threshold.
+                The default of 0 blocks any positive sample, and 1 allows
+                every ray. The final blend uses the original grayscale alpha.
 
         ``debug`` : dict, optional
             ``save_debug`` : bool, optional
-                Compute and save source renders and diagnostic images, geometry
-                archives, and coefficients. Default: ``False``. Target-mask and
-                transferred-color rendering are required in both modes.
+                Save crop-space renders, full-frame overlays and masks,
+                geometry archives, coefficients, and warp diagnostics.
+                Defaults to ``False``.
+
+    Attributes
+    ----------
+    source : FaceSourceRegistry
+        Registry for declaring source slots. See :meth:`FaceSourceRegistry.add`
+        for channel and slot-key validation.
 
     Inputs
     ------
     default : dict
-        One target path under ``image`` or ``path``.
+        One target image path under ``image``, ``images``, or ``path``.
     source:<key> : dict
-        A source slot declared with ``source.add(channels, key=...)``.
-        Accepts one or more paths under ``image``, ``images``, or ``path``.
-        At least one slot is required. Undetected faces are reported and
-        skipped. Execution requires at least one detected source face.
+        Connect a provider with
+        ``provider >> reconstruction.source.add(channels, key=...)``.
+        Each slot receives one or more paths under ``image``, ``images``, or
+        ``path`` and assigns all its images to every named channel. The
+        optional ``key`` identifies the slot and defaults to a generated
+        name such as ``'source1'``. At least one slot and one detected source
+        face are required. Sources without landmarks are recorded and skipped.
 
-        Available channels:
+        Supported channels are:
 
         - ``'identity'``: transfer mean identity coefficients.
         - ``'expression'``: transfer mean expression coefficients.
-        - ``'jaw-span'``: fit the mandibular prior using the view with the
-          smallest combined yaw, pitch, and roll among these references.
-        - ``'color'``: transfer median Lab a/b skin chroma. Sample the
-          central forehead, with the nose bridge as fallback.
+        - ``'jaw-span'``: fit the mandibular-width prior on the mixed identity
+          using the view with the smallest norm of its wrapped rotation angles.
+        - ``'color'``: estimate Lab a/b from the central forehead or nose
+          bridge and transfer the median source chroma to visible skin.
 
     occlusion : dict, optional
-        Target-space occlusion mask path under ``image`` or ``path``, connected
-        through :meth:`occlusion`. White protects original pixels and black
-        allows modification; gray values provide partial protection. A different
-        mask size is resized to the target by nearest-neighbor sampling.
+        One target-space mask path under ``image``, ``images``, or ``path``,
+        connected with ``mask_provider >> reconstruction.occlusion()``.
+        White protects original pixels, black allows modification, and gray
+        blends the original and the reconstruction. A different mask size
+        is resized to the target by nearest-neighbor sampling.
 
     Outputs
     -------
@@ -345,14 +365,17 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
 
         ``image``, ``composite`` : str
             Two references to the same saved RGB composite.
+        ``output_kind`` : str
+            Output label ``'reconstruction_composite'``.
         ``source_images`` : list[str]
             Resolved paths of distinct source images with detected faces.
         ``source_views`` : list[dict]
             Records of detected source views, each containing its resolved
             image path. Numeric and visual diagnostics live under ``debug``.
         ``source_channels`` : dict[str, list[str]]
-            Effective image paths by declared channel. Empty lists indicate
-            that the channel supplied no usable result for the composite.
+            Effective image paths by declared channel. For color, lists
+            the usable samples when chroma transfer was applied. For jaw
+            span, lists the selected reference when its fit succeeded.
         ``rejected_source_images`` : list[dict]
             Undetected source faces, with their image paths and failure reasons.
         ``target_image`` : str
@@ -360,14 +383,16 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
         ``occlusion_image`` : str, optional
             Resolved input mask path, present only when an occlusion is wired.
         ``parameter_origins`` : dict[str, str]
-            Whether each coefficient group comes from source mean or target.
+            Origin of each coefficient group, either ``'source_mean'`` or
+            ``'target'``. The applied jaw prior is reported in ``composition``.
         ``model``, ``params`` : dict
             Resolved model/assets, device, revision, and transfer configuration.
         ``composition`` : dict
-            Applied destination-erosion and feathering radii in pixels. Enabled
-            skin chroma transfer reports contributing views and whether it was applied.
-            A reprojected mouth interior reports its donor image and pixel count
-            under ``mouth_texture``.
+            Destination-erosion and feathering radii in pixels, and the
+            applied ``projected_scale``. Declared jaw-span and color channels
+            add ``jaw_width`` and ``color`` respectively. A successful mouth
+            reprojection adds the donor path and pixel count under
+            ``mouth_texture``.
         ``timing`` : dict
             ``seconds`` measures processing after model loading, including all
             optional diagnostic renders and file writes. Writing the final JSON
@@ -392,6 +417,9 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
             ``mean_source_coefficients`` : dict[str, list[float]]
                 Mean coefficient groups actually transferred from source
                 views, keyed by identity or expression.
+            ``jaw_prior`` : dict, optional
+                Present when jaw-span transfer was requested. Records the
+                width factor, with reference and fit diagnostics when available.
             ``warp`` : dict
                 Shared radial center, ray count, transition width, maximum
                 displacement, and minimum radial Jacobian; empty for an identity
@@ -404,48 +432,49 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
     -----
     Identity references should depict the same person. Expression references
     may depict another person. An image appearing in multiple slots is
-    analyzed once and contributes at most once per selected channel.
+    analyzed once among the sources and contributes at most once per selected
+    channel. Color-only sources use landmarks and RGB samples. Debug mode
+    also infers their coefficients and renders them for inspection.
     Debug color renders show model-lit albedo in either texture mode.
 
     Composition requires the mask-union center inside both silhouettes,
     including the eroded new face. Each ray uses the furthest original-boundary
     hit and the nearest eroded-destination hit to contain the old silhouette
-    inside the replacement. Multiple intersections from concavities are allowed;
-    invalid placement or missing intersections still raise an error.
+    inside the replacement. Concave outlines can contribute multiple
+    intersections. Invalid placement or missing intersections raise an error.
 
-    An optional occlusion mask is applied after contour sampling and destination
-    erosion, leaving the full mesh masks available for geometric alignment. A
-    ray is blocked only when its selected eroded-destination point is protected;
-    adjacent valid directions taper toward identity. An occluded original
-    contour point does not block deformation toward a free destination. The
-    full face is pasted, then the unwarped original is layered over it using
-    the grayscale protection mask as alpha, exactly once. This preserves
-    occluders such as clothes or shoulders without changing inferred
-    geometry. It does not prevent inverse sampling of occluder colors elsewhere.
+    The optional occlusion mask excludes protected target samples from face
+    correspondence and target mouth reprojection. It also blocks radial
+    warp directions whose eroded destination samples exceed the configured
+    threshold. Neighboring directions taper toward identity. After pasting
+    the full reconstruction, the original target is blended over it once
+    with the grayscale protection alpha. The radial background warp can
+    still sample protected colors into nearby unprotected pixels.
 
     Examples
     --------
-    Connect images using the standard target edge and source attachment::
+    Connect the target, assign source channels, and optionally protect
+    foreground occluders with a white-on-black mask.
+
+    .. code-block:: python
 
         target >> reconstruction
         source_views >> reconstruction.source.add(
-            ['identity', 'jaw-span'], key='identity_refs',
+            ['identity', 'jaw-span', 'color'], key='identity_refs',
         )
         expression_ref >> reconstruction.source.add(
             ['expression'], key='expression_ref',
         )
-
-    Optionally protect foreground occluders using a white-on-black mask::
-
         occlusion_mask >> reconstruction.occlusion()
 
-    A minimal specification is::
+    The model requires a local Face Landmarker task.
 
-        {
+    .. code-block:: python
+
+        spec = {
             'model': {
                 'face_landmarker_task': '~/models/mediapipe/face_landmarker.task',
             },
-            'params': {'texture': 'pixel'},
         }
     """
 
@@ -472,6 +501,8 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
         protection. Supply soft edges using smoothing in an upstream mask node.
         The mask must share the target framing. Differing sizes are resized by
         nearest neighbor, retaining the supplied grayscale levels.
+        Positive mask samples are excluded from target texture correspondence
+        and target mouth-interior sampling.
 
         The mask describes protected pixels, not an instruction to create an
         occlusion. For example, an upper-body segmentation behaves as follows:

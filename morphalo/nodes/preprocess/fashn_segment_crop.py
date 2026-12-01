@@ -14,13 +14,13 @@ from morphalo.nodes.common.config_resolve import (SpecInput, resolve_dtype,
 from morphalo.core.cuda_mem import CudaPostRunMixin
 from morphalo.nodes.common.device import is_cuda_device
 from morphalo.nodes.common.io import write_json_sidecar
-from morphalo.nodes.preprocess.crop_debug import write_mask_debug_overlay
 from morphalo.nodes.preprocess.utils import (CropModeSpec, SizeExpr,
                                              expand_bbox_toward_ratio,
                                              parse_crop_mode,
                                              read_shape_cleanup_config,
                                              resolve_segment_target_labels,
                                              validate_size_expr)
+from morphalo.nodes.preprocess.utils.crop_debug import write_mask_debug_overlay
 from morphalo.nodes.preprocess.utils.geometry import (
     expand_clip_bbox_by_size_expr, tight_mask_bbox)
 from morphalo.nodes.preprocess.utils.mask_ops import (

@@ -22,6 +22,7 @@ from morphalo.nodes.common.device import is_cuda_device
 from morphalo.nodes.common.io import load_init_image, write_json_sidecar
 from morphalo.nodes.img import resolve_long_side_size
 from morphalo.nodes.preprocess.utils.body_collision import refine_terminal_collisions
+from morphalo.nodes.preprocess.utils.body_map import body_map_triangle_colors
 from morphalo.nodes.preprocess.utils.body_pose_debug import (
     draw_body_pose_overlay,
     save_pose_crop_debug,
@@ -32,13 +33,16 @@ from morphalo.nodes.preprocess.utils.body_pose_fit import (
     project_body_joints,
     refine_body_pose,
 )
-from morphalo.nodes.preprocess.utils.body_render import fit_body_canvas, render_body
+from morphalo.nodes.preprocess.utils.body_render import (
+    fit_body_canvas, render_body, trim_body_canvas,
+)
 from morphalo.nodes.preprocess.utils.body_shape import (
     adjust_body_volumes,
     rest_body_axes,
     rest_neck_axis,
 )
 from morphalo.nodes.preprocess.utils.color_ops import parse_color
+from morphalo.nodes.preprocess.wiring import BodyMapBundle, BodyMapRegistry
 from morphalo.nodes.sdxl_resolve import (
     resolve_image_paths,
     resolve_single_image_path,
@@ -61,6 +65,7 @@ BODY_SHAPE_PRESETS = {
     'feminine': (0.65, None, 0.90),
 }
 GENDER_ALIASES = {'m': 'masculine', 'f': 'feminine'}
+CANVAS_OPS = ('fit_canvas', 'trim')
 
 
 @dataclass(frozen=True)
@@ -80,7 +85,7 @@ class Config:
     body_volume: float
     neck_thickness: float
     long_side: int | None
-    fit_canvas: bool
+    canvas_ops: tuple[str, ...]
     split_pose_detection: bool
     fit_head: bool
     save_debug: bool
@@ -95,7 +100,9 @@ def _shape_value(
 ) -> float:
     """Validate a finite body-shape value and any inclusive lower and upper bounds."""
     try:
-        valid = isinstance(value, Real) and not isinstance(value, bool) and isfinite(value)
+        valid = isinstance(value, Real) \
+            and not isinstance(value, bool) \
+            and isfinite(value)
     except OverflowError:
         valid = False
 
@@ -108,10 +115,14 @@ def _shape_value(
         minimum, maximum = bounds
 
         if maximum is None and number < minimum:
-            raise ValueError(f"'{node_id}': params.{name} must be at least {minimum}")
+            raise ValueError(
+                f"'{node_id}': params.{name} must be at least {minimum}"
+            )
 
         if maximum is not None and not minimum <= number <= maximum:
-            raise ValueError(f"'{node_id}': params.{name} must be between {minimum} and {maximum}")
+            raise ValueError(
+                f"'{node_id}': params.{name} must be between {minimum} and {maximum}"
+            )
 
     return number
 
@@ -232,13 +243,28 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
     waist_size = params.get('waist_size', waist_preset)
 
     if chest_volume is not None:
-        chest_volume = _shape_value(chest_volume, 'chest_volume', node_id, bounds=(0.0, None))
+        chest_volume = _shape_value(
+            value=chest_volume,
+            name='chest_volume',
+            node_id=node_id,
+            bounds=(0.0, None)
+        )
 
     if hip_volume is not None:
-        hip_volume = _shape_value(hip_volume, 'hip_volume', node_id, bounds=(0.0, None))
+        hip_volume = _shape_value(
+            value=hip_volume,
+            name='hip_volume',
+            node_id=node_id,
+            bounds=(0.0, None)
+        )
 
     if waist_size is not None:
-        waist_size = _shape_value(waist_size, 'waist_size', node_id, bounds=(0.8, 1.2))
+        waist_size = _shape_value(
+            value=waist_size,
+            name='waist_size',
+            node_id=node_id,
+            bounds=(0.8, 1.2)
+        )
 
     body_volume = _shape_value(
         params.get('body_volume', 1.0), 'body_volume', node_id, bounds=(0.75, 1.25),
@@ -251,19 +277,28 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
 
     if long_side is not None:
         if isinstance(long_side, bool) or not isinstance(long_side, Integral) or long_side <= 0:
-            raise ValueError(f"'{node_id}': params.long_side must be a positive integer or None")
+            raise ValueError(
+                f"'{node_id}': params.long_side must be a positive integer or None"
+            )
 
         long_side = int(long_side)
 
-    fit_canvas = params.get('fit_canvas', True)
+    if 'fit_canvas' in params:
+        raise ValueError(f"'{node_id}': use params.canvas_ops in place of params.fit_canvas")
 
-    if not isinstance(fit_canvas, bool):
-        raise ValueError(f"'{node_id}': params.fit_canvas must be a boolean")
+    canvas_ops = params.get('canvas_ops', ['fit_canvas'])
+
+    if not isinstance(canvas_ops, list) or any(
+        not isinstance(op, str) or op not in CANVAS_OPS for op in canvas_ops
+    ):
+        raise ValueError(f"'{node_id}': params.canvas_ops must be a list of fit_canvas or trim")
 
     split_pose_detection = params.get('split_pose_detection', False)
 
     if not isinstance(split_pose_detection, bool):
-        raise ValueError(f"'{node_id}': params.split_pose_detection must be a boolean")
+        raise ValueError(
+            f"'{node_id}': params.split_pose_detection must be a boolean"
+        )
 
     fit_head = params.get('fit_head', False)
 
@@ -284,7 +319,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
         body_volume=body_volume,
         neck_thickness=neck_thickness,
         long_side=long_side,
-        fit_canvas=fit_canvas,
+        canvas_ops=tuple(op for op in CANVAS_OPS if op in canvas_ops),
         split_pose_detection=split_pose_detection,
         fit_head=fit_head,
         save_debug=bool(debug.get('save_debug', False)),
@@ -342,25 +377,61 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
     """
     Render a full-frame MHR mannequin for compositing or image conditioning.
 
-    The main image determines joint angles, global orientation, and camera
-    placement. It also supplies body proportions when used on its own.
-    Connect :meth:`source` to render another person's proportions in the
-    main image's pose. Changes in limb length or torso width can move
-    projected joints and change the silhouette.
+    Source proportions
+    ------------------
+    The main image supplies the pose, global orientation, and camera framing.
+    It also supplies the estimated body proportions when used on its own.
+    Connect one or more photos of the same person through :meth:`source` to
+    use that person's proportions. Each usable view contributes equally to
+    the average of the shape, skeletal length and width, and bone-scale
+    coefficients. The resulting proportions can move projected joints and
+    change the silhouette in the target pose.
+
+    Body map templates
+    ------------------
+    Wire one template image per slot through ``body.maps.add(...)``.
+    Each ``body_map:<key>`` input marks a region to color on the mesh, such
+    as a shirt or a pair of trousers. Specify its projection side and final
+    render color in the slot.
+
+    Prepare an RGB PNG of a headless body in a symmetric pose, with the
+    arms angled down and out and the legs separated. Draw it from the front
+    for ``side='front'`` or from behind for ``side='back'``. Use a front
+    template for ``side='both'``, which also applies its horizontal mirror
+    to the back. Start with a white silhouette on black, fill the garment
+    region, then draw the landmark blobs. Use solid fills with hard edges
+    so intermediate colors from antialiasing do not mark extra coverage.
+
+    - Black (``#000000``) marks the background outside the silhouette.
+    - White (``#FFFFFF``) marks body areas this map leaves unpainted.
+    - Pure green (``#00FF00``) marks exactly twelve separate landmark blobs.
+      Place one on each shoulder, elbow, wrist, hip, knee, and ankle.
+    - Gray or any other color marks the area to paint. The slot's ``color``
+      supplies the base RGB for that entire area.
+
+    Higher ``depth`` values take precedence where maps overlap. For equal
+    depths, later declarations take precedence. Front and back maps with
+    the same depth and color also join across hidden triangles where both
+    projections agree. Areas left unpainted by every map use ``body_color``.
 
     Processing flow
     ---------------
-    1. Select the largest detected person box in the main image. Estimate
-       the pose, camera, and body proportions with InstantHMR.
-    2. Estimate proportions for each usable reference image and average the
-       shape, skeletal lengths and widths, and bone-scale coefficients.
-    3. If configured, fit body segment directions against MediaPipe in the
+    1. Select the largest detected person box in the main image and load
+       the InstantHMR runtime.
+    2. If maps are wired, align each template to a canonical view and
+       assign base colors to mesh triangles.
+    3. Estimate the target pose, camera and proportions with InstantHMR.
+       When reference images are wired, average their usable shape,
+       skeletal length and width, and bone-scale coefficients.
+    4. If configured, fit body segment directions against MediaPipe in the
        image plane and in relative depth. Use the hip midpoint to align the
        pelvis in the target frame.
-    4. Decode the MHR mesh with the chosen proportions and the target pose.
-       Project it into the target frame and use depth ordering to resolve
-       surfaces that overlap.
-    5. Save one shaded RGBA image and its DAG metadata.
+    5. Decode the MHR mesh with the chosen proportions and the target pose.
+       Expand the render canvas when requested, then render with the assigned
+       triangle colors or ``body_color``. Camera depth resolves overlapping
+       surfaces.
+    6. Trim to the visible mesh bounds if requested, then save the shaded
+       RGBA image and its DAG metadata.
 
     Parameters
     ----------
@@ -417,10 +488,18 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
                 target's aspect ratio, rounded to at least one pixel.
                 Defaults to ``None`` to use the target dimensions. Detection
                 and fitting use the original target resolution.
-            ``fit_canvas`` : bool, optional
-                Expand the render canvas on sides where the mannequin
-                overflows, adding a margin of 3% of its projected height.
-                Runs after ``long_side`` is applied. Defaults to ``True``.
+            ``canvas_ops`` : list[str], optional
+                Defaults to ``['fit_canvas']``. An empty list keeps the
+                target-sized canvas after applying ``long_side``.
+
+                - ``'fit_canvas'`` expands the canvas to contain the mesh.
+                  Expanded sides get a margin of 3% of its projected height.
+                - ``'trim'`` crops to the smallest rectangle containing the
+                  visible mesh pixels, with either background mode. Used
+                  alone, it crops only the mesh visible in the target frame.
+
+                When both are selected, expansion runs before trimming,
+                regardless of their order in the list.
             ``gender`` : str, optional
                 Default surface targets on the source mesh, or on the target
                 mesh when no source is connected. ``'estimated'`` (default)
@@ -482,30 +561,55 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
                 input image of each failed crop.
                 Defaults to ``False``.
 
+    Attributes
+    ----------
+    maps : BodyMapRegistry
+        Registry for optional coverage maps. Call ``maps.add()`` once
+        per template to declare a slot and attach its image provider.
+
     Inputs
     ------
     default : dict
-        One target image path under ``image`` or ``path``.
+        One target image path under ``image``, ``images``, or ``path``.
     source : dict, optional
         One or more reference paths under ``image``, ``images``, or ``path``.
         Reference views should depict the same person. Unreadable images and
         failed estimates are recorded, and at least one view must succeed
         when the attachment is connected.
+    body_map:<key> : dict, optional
+        One coverage template image path under ``image``, ``images``, or
+        ``path``. Connect a provider such as ``FileImage`` with
+        ``provider >> body.maps.add(depth=..., side=..., color=..., key=...)``.
+        Each slot takes one image. ``depth`` sets paint order, ``side``
+        selects ``'front'``, ``'back'``, or ``'both'``, and ``color`` is
+        the base color to apply. The optional ``key`` names the slot and
+        defaults to a generated name such as ``'map1'``.
+        See :meth:`BodyMapRegistry.add` for the full parameter contract.
 
     Outputs
     -------
     dict
         ``image`` : str
             PNG path. The base canvas uses the EXIF-oriented target size
-            or the size requested by ``long_side``, and may expand around
-            the projection. Visible mannequin pixels are opaque.
+            or the size requested by ``long_side``. Canvas operations
+            can expand or trim it. Visible mannequin pixels are opaque.
+        ``canvas_ops`` : list[str]
+            Selected canvas operations in execution order.
         ``canvas_padding`` : dict[str, int]
             Added render pixels on the left, top, right, and bottom. The
-            left and top values locate the base canvas within the PNG.
+            left and top values locate the base canvas before trimming.
+        ``canvas_trim_bbox`` : list[int] or None
+            Trim rectangle as ``[left, top, right, bottom]`` in canvas pixels
+            after any padding. Right and bottom are exclusive. Defaults to
+            ``None`` when trimming is disabled.
         ``source_images`` : list[str]
             Reference paths that contributed to the arithmetic mean.
         ``rejected_source_images`` : list[dict]
             Rejected reference paths and their failure reasons.
+        ``body_maps`` : list[dict]
+            Applied coverage maps in paint order. Each entry records the slot
+            key, resolved image path, side, depth, and RGB color. An empty
+            list means the render uses the base body color.
         ``pose_fit`` : dict, optional
             Status and available diagnostics when a pose task is configured.
             These include the selected MediaPipe world X/Y signs and
@@ -548,10 +652,10 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
     or as a source view if the subject is detected and estimation succeeds.
     InstantHMR estimates a full body from the available pixels. Pose and
     proportions for regions outside the frame or hidden by occlusion can
-    therefore be less reliable. Every usable source view contributes equally
-    to the proportion average, including its estimates for hidden regions.
+    therefore be less reliable. The source average includes estimates for
+    hidden regions.
     For a partial target, the full mesh is projected at the target scale
-    and can extend the canvas when ``fit_canvas`` is enabled.
+    and can extend the canvas when ``canvas_ops`` contains ``'fit_canvas'``.
 
     Pose refinement matches landmarks by anatomical side. It selects global
     X/Y signs for the MediaPipe world coordinates by comparing their segment
@@ -583,7 +687,8 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
     The chosen proportions set the bone lengths. The distance between the
     virtual shoulder and hip midpoints can vary as the spine bends. Focal
     length and camera depth are fixed throughout the fit. Local clavicle,
-    head, wrist, finger, and toe rotations come from InstantHMR.
+    wrist, finger, and toe rotations come from InstantHMR. Setting
+    ``fit_head=True`` allows the fitter to refine the neck and head angles.
 
     Volume controls deform the transferred or estimated surface before
     skinning. The selected skeletal proportions determine joint placement.
@@ -599,14 +704,26 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
 
     Examples
     --------
-    Wire a single pose image to the main input and a ``FileImage`` containing
-    one or more body references to the optional attachment::
+    Wire a pose image, optional body references, and a set of coverage
+    templates. The trousers use a single front template for both sides.
+    The shirt uses separate front and back templates and takes precedence
+    where it overlaps the trousers.
+
+    .. code-block:: python
 
         target >> body
         references >> body.source()
+        trousers >> body.maps.add(depth=0, side='both', color='#444957')
+        shirt_front >> body.maps.add(depth=1, side='front', color='#93394f')
+        shirt_back >> body.maps.add(depth=1, side='back', color='#93394f')
     """
 
     spec: SpecInput = field(default_factory=dict)
+    maps: BodyMapRegistry = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.maps = BodyMapRegistry(owner=self)
 
     @property
     def uses_cuda(self) -> bool:
@@ -651,6 +768,7 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
             path=None,
             input=input,
         )
+        maps = BodyMapBundle(self.maps.specs, node_id=self.id, input=input)
 
         source_paths = []
 
@@ -683,7 +801,10 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
 
         # The target estimate defines the output frame, camera, and joint pose.
         detector = get_yolo(model_name=cfg.yolo_model, device=cfg.device)
-        target_image = load_init_image(target_path, apply_exif_orientation=True)
+        target_image = load_init_image(
+            target_path,
+            apply_exif_orientation=True
+        )
         render_width, render_height = target_image.size
         render_scale = 1.0
 
@@ -704,6 +825,11 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
             rig_path=cfg.rig_path,
             device=cfg.device,
         )
+        triangle_colors = body_map_triangle_colors(
+            runtime=runtime,
+            maps=maps,
+            body_color=cfg.body_color
+        ) if maps.layers else None
         target = runtime.estimate(target_rgb, target_bbox)
 
         # Collect proportions in the shared MHR basis. Reuse the target estimate
@@ -744,7 +870,8 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
         height, width = target_rgb.shape[:2]
         pose_fit = None
         landmarks = None
-        crop_debug: dict[str, BodyPoseCrop] | None = {} if cfg.save_debug else None
+        crop_debug: dict[str, BodyPoseCrop] | None = {
+        } if cfg.save_debug else None
 
         if cfg.pose_landmarker_task is not None:
             pose_landmarker = get_mediapipe_pose_landmarker(
@@ -780,8 +907,12 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
             or cfg.neck_thickness != 1.0
             or any(value is not None for value in local_targets)
         ):
-            body_axes = rest_body_axes(runtime.rig) if cfg.body_volume != 1.0 else None
-            neck_axis = rest_neck_axis(runtime.rig) if cfg.neck_thickness != 1.0 else None
+            body_axes = rest_body_axes(
+                runtime.rig
+            ) if cfg.body_volume != 1.0 else None
+            neck_axis = rest_neck_axis(
+                runtime.rig
+            ) if cfg.neck_thickness != 1.0 else None
             mesh = partial(
                 mesh,
                 rest_deformation=partial(
@@ -812,7 +943,7 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
         render_focal = target.focal_length * render_scale
         padding = (0, 0, 0, 0)
 
-        if cfg.fit_canvas:
+        if 'fit_canvas' in cfg.canvas_ops:
             padding = fit_body_canvas(
                 vertices,
                 runtime.faces,
@@ -821,6 +952,7 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
                 focal=render_focal,
             )
 
+        trim = 'trim' in cfg.canvas_ops
         image = render_body(
             vertices,
             runtime.faces,
@@ -828,11 +960,16 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
             height=render_height,
             focal=render_focal,
             body_color=cfg.body_color,
-            background_color=cfg.background_color,
+            background_color=None if trim else cfg.background_color,
             padding=padding,
+            triangle_colors=triangle_colors,
         )
+        trim_bbox = None
 
-        # Persist the PNG and the source diagnostics for downstream DAG runs.
+        if trim:
+            image, trim_bbox = trim_body_canvas(image, background_color=cfg.background_color)
+
+        # Persist the PNG and its metadata for downstream DAG runs.
         out_path = make_node_output_path(
             out_dir=Path(output_dir),
             node_id=self.id,
@@ -844,9 +981,21 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
             'node': self.op,
             'id': self.id,
             'image': str(out_path),
+            'canvas_ops': list(cfg.canvas_ops),
             'canvas_padding': dict(zip(('left', 'top', 'right', 'bottom'), padding)),
+            'canvas_trim_bbox': list(trim_bbox) if trim_bbox is not None else None,
             'source_images': sources,
             'rejected_source_images': rejected,
+            'body_maps': [
+                {
+                    'key': spec.key,
+                    'image': str(path),
+                    'side': spec.side,
+                    'depth': spec.depth,
+                    'color': list(spec.color),
+                }
+                for spec, path in maps.layers
+            ],
         }
 
         if pose_fit is not None:
@@ -862,10 +1011,11 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
                 proportions=proportions,
                 image_size=(width, height),
             )
-            # Account for integer rounding of the shorter side at the principal point.
+            trim_left, trim_top = trim_bbox[:2] if trim_bbox is not None else (0, 0)
+            # Include padding, trim, and the rounded principal point.
             offset = (
-                padding[0] + (render_width - width * render_scale) / 2,
-                padding[1] + (render_height - height * render_scale) / 2,
+                padding[0] - trim_left + (render_width - width * render_scale) / 2,
+                padding[1] - trim_top + (render_height - height * render_scale) / 2,
             )
             draw_body_pose_overlay(
                 image,

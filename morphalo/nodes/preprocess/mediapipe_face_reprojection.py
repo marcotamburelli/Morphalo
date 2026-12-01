@@ -78,30 +78,34 @@ class MediaPipeFaceReprojection(NodeRef):
     """
     Transfer source face geometry and render a composite with target RGB pixels.
 
-    Source views supply facial proportions and expression. The target supplies
-    pose, placement, scale, and photographic appearance. Use the RGB composite
-    directly as an input to img2img, or feed it to ``ImgAuxMap`` to derive depth,
-    Canny, or line-art conditioning. Several map branches can share one geometry
-    transfer.
+    Connect the reference views through :meth:`source` to supply facial
+    proportions and expression. The default input supplies the target pose,
+    placement, scale, and RGB pixels. Use :meth:`occlusion` to protect pixels
+    in the target frame. The RGB composite can feed Img2Img and multiple
+    ``ImgAuxMap`` conditioning branches.
 
     Processing flow
     ---------------
-    1. Resolve the target, source views, and optional target-space occlusion
-       mask. Load the target RGB and the mask's continuous protection alpha.
-    2. Detect MediaPipe XYZ landmarks in the target and each usable source.
-       Record source yaw and any source views skipped after detection fails.
-    3. Normalize source landmarks into the frame of the view with the smallest
-       absolute yaw. Keep that view's X/Y coordinates and fuse Z across views
-       using yaw-derived weights.
-    4. Fit a 3D similarity transform from fused source geometry to the target.
-       Reproject target RGB onto the transferred triangles. Resolve overlapping
-       triangles by destination depth and interpolate displacement across
-       enclosed mesh openings such as eyes and the inside of the mouth.
-    5. Warp the target background where the silhouettes differ, feather the
-       reprojected face, and restore protected target pixels as a final layer.
-    6. Save the RGB composite and build its output payload.
-    7. If enabled, save diagnostics alongside the composite. Write the JSON
-       sidecar with the geometry, input provenance, and compositing settings.
+    1. Resolve the target, source views, and optional target-space mask.
+       Load the target RGB and resize the protection mask to its frame.
+    2. Detect source landmarks and facial transforms with the cached
+       Face Landmarker. Derive yaw from each usable source transform and
+       record sources skipped after a landmark or transform detection failure.
+       Detect the target landmarks with the same landmarker.
+    3. Choose the source with the smallest absolute yaw as the reference.
+       Align the other views to it with 3D similarity transforms. Use its X/Y
+       landmarks and fuse the aligned Z coordinates with yaw-based weights.
+    4. Fit a 3D similarity transform from the fused source landmarks to the
+       target. Rasterize the original silhouette and reproject target RGB onto
+       the transferred triangles. Resolve overlaps by destination depth and
+       interpolate displacement across enclosed eye and mouth openings.
+    5. When the silhouettes differ, radially warp the target background so the
+       original contour fits under the eroded insertion. The optional mask
+       blocks rays according to ``params.occlusion_threshold``. Feather the
+       face onto the background and restore the original target using the
+       mask's continuous alpha.
+    6. Save the RGB composite and optional diagnostics, then write the JSON
+       sidecar with the transform, input provenance, and compositing settings.
 
     Parameters
     ----------
@@ -117,38 +121,47 @@ class MediaPipeFaceReprojection(NodeRef):
                 Required path to the MediaPipe Face Landmarker ``.task`` file.
 
             ``device`` : str, optional
-                Logical device used as part of the shared landmarker cache key.
-                Default is ``'cpu'``.
+                Cache-key label for the shared landmarker. Defaults to
+                ``'cpu'``. Inference uses MediaPipe's default delegate.
 
         ``params`` : dict, optional
             ``occlusion_threshold`` : float, optional
-                Block a radial warp ray when protection at its eroded insertion
-                endpoint exceeds this value in ``[0, 1]``. Default is ``0.0``.
-                The final RGB blend uses the continuous mask values.
+                Threshold in ``[0, 1]`` for blocking radial warp rays. A ray is
+                blocked when the protection value at its eroded insertion
+                endpoint strictly exceeds the threshold. The default of 0
+                blocks any positive sample, and 1 allows every ray. The
+                final RGB blend uses the original grayscale alpha.
 
         ``debug`` : dict, optional
             ``save_debug`` : bool, optional
-                Save landmark overlays, normalized source views, masks, and
-                compositing intermediates. Default is ``False``.
+                Save landmark overlays, normalized and fused source landmarks,
+                masks, and compositing intermediates. Include background warp
+                diagnostics when available. Defaults to ``False``.
 
     Inputs
     ------
     default : dict
-        A single target image under ``image`` or ``path``. It supplies the
-        destination pose and the pixels used for the entire composite.
+        One target image under ``image``, ``images``, or ``path``, connected
+        with ``target >> geometry``. It supplies the destination pose and
+        all RGB pixels for the composite.
     source : dict
-        One or more views of the same person under ``image``, ``images``, or
-        ``path``, connected through :meth:`source`. Detection failures are
-        recorded and skipped. At least one usable source is required.
+        One upstream payload with one or more views of the same person under
+        ``image``, ``images``, or ``path``, connected with
+        ``references >> geometry.source()``. Views without usable landmarks
+        or a usable facial transform are recorded and skipped. At least one
+        usable source view is required.
     occlusion : dict, optional
-        One mask image in target coordinates under ``image`` or ``path``,
-        connected through :meth:`occlusion`. White preserves original target
-        pixels, black permits changes, and gray blends proportionally.
+        One mask image under ``image``, ``images``, or ``path``, connected
+        with ``mask_provider >> geometry.occlusion()``. Use the target framing.
+        A different image size is resized with nearest-neighbor sampling.
+        White restores original target pixels, black allows the reconstruction,
+        and gray blends the two proportionally.
 
     Outputs
     -------
     dict
-        RGB composite and metadata for the geometry transfer.
+        RGB composite and metadata for the geometry transfer. The payload
+        is also written to a JSON sidecar.
 
         ``image`` / ``composite`` : str
             Path to the RGB PNG in the full target image frame.
@@ -163,32 +176,41 @@ class MediaPipeFaceReprojection(NodeRef):
         ``rejected_source_images`` : list[dict]
             Path and rejection reason for each skipped view.
         ``source_views`` : list[dict]
-            Per-source yaw, depth weight, and reference-view status. Debug
-            paths are included when ``debug.save_debug`` is enabled.
+            Each usable view's ``image``, ``yaw_degrees``, relative
+            ``depth_weight`` before normalization, and ``is_base`` flag.
+            Debug mode adds ``debug_image`` and ``debug_normalized``.
         ``transform`` : list[list[float]]
-            Homogeneous ``(4, 4)`` similarity transform from fused source
-            landmarks to the target geometry.
+            Homogeneous ``(4, 4)`` matrix mapping fused source landmarks into
+            the target frame with rotation, uniform scale, and translation.
         ``composition`` : dict
-            Erosion and feather radii in pixels.
+            Configured ``erosion_radius`` for the insertion during background
+            warping and applied ``feather_radius``, both in pixels.
         ``model`` / ``params`` : dict
             Resolved landmarker settings and occlusion threshold.
         ``debug`` : dict, optional
-            Diagnostic paths and statistics, including landmark alignment,
-            warped RGB, mask geometry, and warp displacement when available.
+            Present when ``debug.save_debug`` is enabled. Includes paths to the
+            target and fused landmark overlays, geometry alignment, reprojected
+            RGB face, warped background, the two silhouettes, and blend alpha.
+            Also includes ``geometry_comparison`` and ``warp`` statistics,
+            with ``warp`` empty when the warp is skipped. Includes
+            ``occlusion_mask`` for a supplied mask and ``warp_displacement``
+            when a displacement field is available.
         ``metadata`` : str
-            Path to the JSON sidecar.
+            Path to the JSON sidecar, added to the returned payload after writing.
 
     Notes
     -----
     MediaPipe depth is relative. Fusion favors oblique source views up to
     60 degrees of absolute yaw and gives views at or beyond 80 degrees zero
     depth weight. With one view or zero total weight, depth comes from the
-    reference view. The transferred expression follows the source landmarks.
+    reference view. Ties in absolute yaw select the earliest usable view.
+    The transferred expression follows the source landmarks.
 
     Changes in expression or pose can stretch target pixels near the eyes,
-    lips, and self-occluded regions. The occlusion mask protects original
-    target positions. Reprojection and warp can still sample occluder colors
-    into neighboring areas.
+    lips, and self-occluded regions. The occlusion mask applies to radial
+    warp directions and final compositing in the target frame. RGB sampling
+    during reprojection and warping can carry occluder colors into neighboring
+    unprotected areas.
 
     Examples
     --------
@@ -220,8 +242,9 @@ class MediaPipeFaceReprojection(NodeRef):
         Supply one image or several views of the same person through a single
         upstream payload. The view with the smallest absolute yaw supplies X/Y
         facial proportions. Additional views contribute relative depth where
-        their yaw gives them positive weight. The default DAG input supplies
-        the target image and its pose, framing, and RGB pixels.
+        their yaw gives them positive weight after 3D alignment to that view.
+        The default DAG input supplies the target image and its pose,
+        framing, and RGB pixels.
 
         Examples
         --------
@@ -246,8 +269,8 @@ class MediaPipeFaceReprojection(NodeRef):
         -------
         AttachmentSink
             Sink bound to the ``source`` input. The node resolves paths from
-            ``image``, ``images``, or ``path`` and records detection failures
-            per view.
+            ``image``, ``images``, or ``path`` and records views whose
+            landmarks or facial transform could not be detected.
         """
         return AttachmentSink(name=f'source:{self.id}', target=self, input_id='source')
 
@@ -255,8 +278,10 @@ class MediaPipeFaceReprojection(NodeRef):
         """
         Declare the target-space mask protecting foreground objects.
 
-        Connect one mask under ``image`` or ``path`` with the same framing as
-        the target image. The node resizes it with nearest neighbor when needed.
+        Connect one mask under ``image``, ``images``, or ``path`` with the
+        same framing as the target image. The node resizes it with nearest
+        neighbor when needed. White restores the original pixel, black
+        keeps the composite, and gray blends the two.
         Warp rays are blocked when the mask value at their eroded insertion
         endpoint exceeds ``params.occlusion_threshold``. After feathering the
         new face, the node restores the unwarped target as a separate layer
@@ -271,6 +296,14 @@ class MediaPipeFaceReprojection(NodeRef):
         -----
         The mask protects pixels at their original positions in the composite.
         The warp and RGB reprojection can still sample occluder colors elsewhere.
+
+        Examples
+        --------
+        Attach an upstream grayscale mask.
+
+        .. code-block:: python
+
+            foreground_mask >> geometry.occlusion()
         """
         return AttachmentSink(
             name=f'occlusion:{self.id}', target=self, input_id='occlusion',

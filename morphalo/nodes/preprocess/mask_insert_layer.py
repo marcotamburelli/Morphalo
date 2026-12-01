@@ -184,6 +184,9 @@ class Config:
     fill_holes : bool
         If true, fill enclosed holes in the fitting mask.
 
+    clip_to_mask : bool
+        If true, clip the placed overlay's alpha to the original mask.
+
     save_debug : bool
         If true, save a debug image showing the fitted rectangle.
     """
@@ -196,6 +199,7 @@ class Config:
     box_blend: NormalizedBoxBlend
     max_bridge_distance: Optional[str]
     fill_holes: bool
+    clip_to_mask: bool
     save_debug: bool
 
 
@@ -302,6 +306,9 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
         params.get('box_blend', 0.0),
         node_id=node_id,
     )
+    clip_to_mask = params.get('clip_to_mask', True)
+    if not isinstance(clip_to_mask, bool):
+        raise ValueError(f"'{node_id}': params.clip_to_mask must be a boolean")
 
     return Config(
         threshold=threshold,
@@ -316,6 +323,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
             name='params.max_bridge_distance',
         ),
         fill_holes=bool(params.get('fill_holes', False)),
+        clip_to_mask=clip_to_mask,
         save_debug=bool(debug.get('save_debug', False)),
     )
 
@@ -1688,7 +1696,7 @@ def _place_overlay_on_local_canvas(
 @dataclass
 class MaskInsertLayer(NodeRef):
     """
-    Create a transparent overlay layer fitted inside a mask.
+    Create a transparent overlay layer positioned using a mask.
 
     ``MaskInsertLayer`` reads a binary or grayscale mask, finds a large rotated
     rectangle inside the foreground region, fits an attached overlay image into
@@ -1733,7 +1741,8 @@ class MaskInsertLayer(NodeRef):
     12. Place the resized overlay according to the selected local anchor.
     13. Warp the local overlay canvas into the rotated rectangle in full-image
         coordinates.
-    14. Clip the final alpha channel to the original mask.
+    14. Clip the final alpha channel to the original mask when
+        ``params.clip_to_mask`` is enabled.
     15. Save the generated full-frame RGBA layer and JSON sidecar.
 
     Rectangle fitting
@@ -1765,11 +1774,10 @@ class MaskInsertLayer(NodeRef):
     Overlay placement
     -----------------
     The overlay image is inserted into the local rectangle coordinate system.
-    Content insets define the local content area used for resizing and anchoring:
-    positive values move the corresponding edge inward, while negative values
-    expand it outward beyond the fitted rectangle. Overlay pixels outside the
-    fitted rectangle are preserved during local placement and final clipping is
-    performed only against the source mask.
+    Content insets define the local content area used for resizing and anchoring.
+    Positive values move the corresponding edge inward, and negative values
+    expand it outward beyond the fitted rectangle. Set ``clip_to_mask=False``
+    to retain overflow beyond the source mask within the output canvas.
 
     ``resize='fit'``
         Preserve aspect ratio and scale the overlay so that it is fully contained
@@ -1824,8 +1832,8 @@ class MaskInsertLayer(NodeRef):
             Alternative key for the filesystem path.
 
         The mask may be binary or grayscale. It is binarized using
-        ``params.threshold``. White/foreground pixels define the usable insertion
-        region.
+        ``params.threshold``. Foreground pixels define the fitting region and,
+        by default, the final alpha boundary.
 
     overlay : dict
         Required overlay image payload, wired through :meth:`overlay`. The node
@@ -1898,6 +1906,11 @@ class MaskInsertLayer(NodeRef):
     ``params.fill_holes`` : bool, default=False
         If true, fill enclosed holes in the helper mask used for rectangle
         fitting.
+
+    ``params.clip_to_mask`` : bool, default=True
+        Restrict the overlay's alpha to the original mask. Set to ``False``
+        to use the mask for alignment while allowing the overlay to extend
+        beyond it. The output canvas uses the mask image dimensions.
 
     ``debug.save_debug`` : bool, default=False
         If true, save a debug image showing the mask, final fitted rectangle,
@@ -1981,7 +1994,8 @@ class MaskInsertLayer(NodeRef):
         overlay input. At runtime, the attached overlay image is rotated according
         to ``rotation_deg``, resized according to ``resize``, placed inside the
         fitted rectangle according to ``position``, warped into full-image
-        coordinates, and clipped to the source mask.
+        coordinates, and clipped to the source mask when
+        ``params.clip_to_mask`` is enabled.
 
         Parameters
         ----------
@@ -2026,8 +2040,8 @@ class MaskInsertLayer(NodeRef):
               contained inside the content box.
             - ``'cover'``:
               Preserve aspect ratio and scale the overlay so that it covers the
-              whole content box. Excess pixels may overflow the fitted rectangle
-              and are clipped only by the final mask.
+              whole content box. Excess pixels can extend beyond the fitted
+              rectangle, subject to the canvas and optional mask clipping.
             - ``'stretch'``:
               Resize the overlay exactly to the content box, without preserving
               aspect ratio.
@@ -2189,7 +2203,8 @@ class MaskInsertLayer(NodeRef):
             local_rect_size=(box_width, box_height),
         )
 
-        layer = _clip_layer_to_mask(layer, mask)
+        if cfg.clip_to_mask:
+            layer = _clip_layer_to_mask(layer, mask)
 
         out_path = make_node_output_path(
             out_dir=Path(output_dir),
@@ -2261,6 +2276,7 @@ class MaskInsertLayer(NodeRef):
                 'box_blend': list(cfg.box_blend),
                 'max_bridge_distance': cfg.max_bridge_distance,
                 'fill_holes': cfg.fill_holes,
+                'clip_to_mask': cfg.clip_to_mask,
             },
             'debug_image': debug_path,
             'timing': {

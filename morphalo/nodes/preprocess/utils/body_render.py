@@ -25,7 +25,7 @@ def _project_vertices(
 
 def fit_body_canvas(
     vertices: np.ndarray,
-    faces: np.ndarray,
+    triangles: np.ndarray,
     *,
     width: int,
     height: int,
@@ -38,9 +38,9 @@ def fit_body_canvas(
     ----------
     vertices : numpy.ndarray
         Mesh vertices in camera-space metres.
-    faces : numpy.ndarray
-        Zero-based triangle indices. Only faces in front of the near plane
-        contribute to the projected bounds.
+    triangles : numpy.ndarray
+        Zero-based vertex indices of shape ``(T, 3)``. Only triangles in
+        front of the near plane contribute to the projected bounds.
     width, height : int
         Original target dimensions in pixels.
     focal : float
@@ -52,13 +52,13 @@ def fit_body_canvas(
         Left, top, right, and bottom padding in pixels. A side that overflows
         also receives a margin of 3% of the full projected mesh height.
     """
-    visible_faces = faces[np.all(vertices[faces, 2] >= NEAR_PLANE, axis=1)]
+    triangles_in_front = triangles[np.all(vertices[triangles, 2] >= NEAR_PLANE, axis=1)]
 
-    if not visible_faces.size:
+    if not triangles_in_front.size:
         return (0, 0, 0, 0)
 
     projected, _ = _project_vertices(
-        vertices[np.unique(visible_faces)],
+        vertices[np.unique(triangles_in_front)],
         width=width,
         height=height,
         focal=focal,
@@ -75,15 +75,57 @@ def fit_body_canvas(
     return left, top, right, bottom
 
 
-def _vertex_shading(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+def trim_body_canvas(
+    image: Image.Image,
+    *,
+    background_color: tuple[int, int, int] | None,
+) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    """
+    Crop a mannequin render to its visible pixels and apply a background.
+
+    Parameters
+    ----------
+    image : PIL.Image.Image
+        RGBA render with a transparent background and opaque mesh pixels.
+    background_color : tuple[int, int, int] or None
+        RGB fill to apply after cropping. Use ``None`` for a transparent
+        background.
+
+    Returns
+    -------
+    tuple[PIL.Image.Image, tuple[int, int, int, int]]
+        Cropped RGBA image and its ``(left, top, right, bottom)`` bounds
+        in the original render canvas. Right and bottom are exclusive.
+
+    Raises
+    ------
+    ValueError
+        If the input contains no visible mesh pixels.
+    """
+    bbox = image.getchannel('A').getbbox()
+
+    if bbox is None:
+        raise ValueError('MHR render contains no visible pixels to trim')
+
+    image = image.crop(bbox)
+
+    if background_color is not None:
+        background = Image.new('RGBA', image.size, (*background_color, 255))
+        background.alpha_composite(image)
+        image = background
+
+    return image, bbox
+
+
+def _vertex_shading(vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray:
     """
     Compute a shading multiplier for each vertex in camera space.
 
     The cross product of each triangle's edges gives a normal whose magnitude
-    is proportional to its area. Sum the incident face normals at each vertex
-    and normalize the result to obtain a smooth vertex normal. The diffuse
-    contribution is the clamped dot product with a light above and to the
-    left of the camera. A vertex with a zero accumulated normal receives
+    is proportional to its area. Sum the incident triangle normals at each
+    vertex and normalize the result to obtain a smooth vertex normal. The
+    diffuse contribution is the clamped dot product with a light above and to
+    the left of the camera. A vertex with a zero accumulated normal receives
     only the ambient contribution.
 
     Parameters
@@ -91,8 +133,8 @@ def _vertex_shading(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
     vertices : numpy.ndarray
         Floating-point mesh vertices of shape ``(V, 3)`` in camera space.
         X points right, Y points down, and Z increases away from the camera.
-    faces : numpy.ndarray
-        Zero-based triangle indices of shape ``(F, 3)``, with consistent
+    triangles : numpy.ndarray
+        Zero-based vertex indices of shape ``(T, 3)``, with consistent
         outward-facing winding.
 
     Returns
@@ -102,15 +144,15 @@ def _vertex_shading(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
         The renderer interpolates these values across each visible triangle
         before multiplying the base RGB color.
     """
-    triangles = vertices[faces]
-    face_normals = np.cross(
-        triangles[:, 1] - triangles[:, 0],
-        triangles[:, 2] - triangles[:, 0],
+    triangle_vertices = vertices[triangles]
+    triangle_normals = np.cross(
+        triangle_vertices[:, 1] - triangle_vertices[:, 0],
+        triangle_vertices[:, 2] - triangle_vertices[:, 0],
     )
     normals = np.zeros_like(vertices)
 
-    for corner in faces.T:
-        np.add.at(normals, corner, face_normals)
+    for corner in triangles.T:
+        np.add.at(normals, corner, triangle_normals)
 
     norms = np.linalg.norm(normals, axis=1, keepdims=True)
     normals /= np.maximum(norms, 1e-12)
@@ -122,67 +164,54 @@ def _vertex_shading(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
     return 0.36 + 0.64 * diffuse
 
 
-def render_body(
-    vertices: np.ndarray,
-    faces: np.ndarray,
+def _rasterize_triangles(
+    projected: np.ndarray,
+    vertex_depth: np.ndarray,
+    triangles: np.ndarray,
+    triangle_ids: np.ndarray,
+    z_buffer: np.ndarray,
     *,
-    width: int,
-    height: int,
-    focal: float,
-    body_color: tuple[int, int, int],
-    background_color: tuple[int, int, int] | None,
-    padding: tuple[int, int, int, int] = (0, 0, 0, 0),
-) -> Image.Image:
+    left: int = 0,
+    top: int = 0,
+):
     """
-    Project and shade a mesh with a perspective camera.
+    Rasterize selected triangles into a depth buffer.
 
-    The principal point is centered in the original target frame. Padding
-    translates that frame within the output canvas.
-    An inverse-depth buffer selects the nearest surface at each pixel.
-    The renderer skips triangles with any vertex at a depth below 0.1 mm.
+    Update the buffer in place before yielding each triangle's visible
+    pixels. Later triangles can replace pixels when they are closer.
 
     Parameters
     ----------
-    vertices : numpy.ndarray
-        Mesh vertices of shape ``(V, 3)`` in camera-space metres, with X
-        rightward, Y downward, and Z increasing away from the camera.
-    faces : numpy.ndarray
-        Zero-based triangle indices of shape ``(F, 3)``.
-    width, height : int
-        Target dimensions in pixels, before padding.
-    focal : float
-        Target focal length in pixels.
-    body_color : tuple[int, int, int]
-        Base RGB color before applying shading. Components are in [0, 255].
-    background_color : tuple[int, int, int] or None
-        Opaque RGB fill, or ``None`` for a transparent background.
-    padding : tuple[int, int, int, int], optional
-        Left, top, right, and bottom canvas extension in pixels.
+    projected : numpy.ndarray
+        Vertex positions of shape ``(V, 2)`` in unpadded pixel coordinates.
+    vertex_depth : numpy.ndarray
+        Depth values of shape ``(V,)`` that interpolate linearly in screen
+        space. Larger values are closer to the camera.
+    triangles : numpy.ndarray
+        Zero-based vertex indices of shape ``(T, 3)``.
+    triangle_ids : numpy.ndarray
+        One-dimensional array of triangle indices in rasterization order.
+    z_buffer : numpy.ndarray
+        Writable depth buffer of shape ``(height, width)`` in canvas
+        coordinates. The caller initializes it for the chosen depth metric.
+    left, top : int, optional
+        Pixel offsets from the unpadded projection to the output canvas.
 
-    Returns
-    -------
-    PIL.Image.Image
-        RGBA image with alpha 255 at visible mesh pixels.
-
-    Raises
+    Yields
     ------
-    ValueError
-        If the projected mesh covers no pixel in the output frame.
+    tuple
+        Triangle index, its three vertex indices, the bounding-box slices in
+        the canvas, a boolean mask of pixels that passed the depth test,
+        the three screen-space barycentric weights, and the interpolated
+        depths within the bounding box.
     """
-    faces_in_front = faces[np.all(vertices[faces, 2] >= NEAR_PLANE, axis=1)]
-    projected, inverse_z = _project_vertices(vertices, width=width, height=height, focal=focal)
-    left, top, right, bottom = padding
-    width += left + right
-    height += top + bottom
-    shading = _vertex_shading(vertices, faces)
-
+    height, width = z_buffer.shape
     # Sample in target coordinates and write into the padded canvas.
     pixel_x = np.arange(-left, width - left, dtype=np.float32)[None, :]
     pixel_y = np.arange(-top, height - top, dtype=np.float32)[:, None]
-    z_buffer = np.zeros((height, width), dtype=np.float32)
-    illumination = np.zeros_like(z_buffer)
 
-    for indices in faces_in_front:
+    for triangle_id in triangle_ids:
+        indices = triangles[triangle_id]
         xy = projected[indices]
         x0 = max(0, int(np.ceil(xy[:, 0].min())) + left)
         x1 = min(width, int(np.floor(xy[:, 0].max())) + left + 1)
@@ -204,7 +233,7 @@ def render_body(
         c = (edge_b[0] * y - edge_b[1] * x) / area
         a = 1 - b - c
 
-        za, zb, zc = inverse_z[indices]
+        za, zb, zc = vertex_depth[indices]
         depth = a * za + b * zb + c * zc
         region = np.s_[y0:y1, x0:x1]
         nearer = (
@@ -218,7 +247,127 @@ def render_body(
             continue
 
         z_buffer[region][nearer] = depth[nearer]
+        yield triangle_id, indices, region, nearer, (a, b, c), depth
 
+
+def orthographic_triangle_ids(
+    projected: np.ndarray,
+    depth: np.ndarray,
+    triangles: np.ndarray,
+    *,
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """
+    Rasterize an orthographic projection to a map of visible mesh triangles.
+
+    Interpolate triangle depth in screen space and select the closest
+    surface at each pixel. The triangle IDs can be used to transfer a
+    two-dimensional coverage mask back to the mesh.
+
+    Parameters
+    ----------
+    projected : numpy.ndarray
+        Orthographically projected vertices of shape ``(V, 2)`` in pixel
+        coordinates, with X pointing right and Y pointing down.
+    depth : numpy.ndarray
+        Per-vertex depth values of shape ``(V,)``. Larger values are closer
+        to the camera.
+    triangles : numpy.ndarray
+        Zero-based vertex indices of shape ``(T, 3)``.
+    width, height : int
+        Output canvas dimensions in pixels.
+
+    Returns
+    -------
+    numpy.ndarray
+        Integer array of shape ``(height, width)``. Each covered pixel
+        contains the row index of the nearest triangle in ``triangles``.
+        Background pixels contain ``-1``.
+    """
+    z_buffer = np.full((height, width), -np.inf, dtype=np.float32)
+    visible_triangle_ids = np.full((height, width), -1, dtype=np.int32)
+
+    for triangle_id, _, region, nearer, _, _ in _rasterize_triangles(
+        projected, depth, triangles, np.arange(len(triangles)), z_buffer,
+    ):
+        visible_triangle_ids[region][nearer] = triangle_id
+
+    return visible_triangle_ids
+
+
+def render_body(
+    vertices: np.ndarray,
+    triangles: np.ndarray,
+    *,
+    width: int,
+    height: int,
+    focal: float,
+    body_color: tuple[int, int, int],
+    background_color: tuple[int, int, int] | None,
+    padding: tuple[int, int, int, int] = (0, 0, 0, 0),
+    triangle_colors: np.ndarray | None = None,
+) -> Image.Image:
+    """
+    Project and shade a mesh with a perspective camera.
+
+    The principal point is centered in the original target frame. Padding
+    translates that frame within the output canvas.
+    An inverse-depth buffer selects the nearest surface at each pixel.
+    The renderer skips triangles with any vertex at a depth below 0.1 mm.
+
+    Parameters
+    ----------
+    vertices : numpy.ndarray
+        Mesh vertices of shape ``(V, 3)`` in camera-space metres, with X
+        rightward, Y downward, and Z increasing away from the camera.
+    triangles : numpy.ndarray
+        Zero-based vertex indices of shape ``(T, 3)``.
+    width, height : int
+        Target dimensions in pixels, before padding.
+    focal : float
+        Target focal length in pixels.
+    body_color : tuple[int, int, int]
+        Base RGB color used for the whole mesh when ``triangle_colors`` is
+        ``None``. Components are in [0, 255].
+    background_color : tuple[int, int, int] or None
+        Opaque RGB fill, or ``None`` for a transparent background.
+    padding : tuple[int, int, int, int], optional
+        Left, top, right, and bottom canvas extension in pixels.
+    triangle_colors : numpy.ndarray or None, optional
+        Base RGB colors of shape ``(T, 3)`` in the same row order as
+        ``triangles``. Components are in [0, 255]. Each visible pixel uses the
+        color of its nearest triangle, multiplied by the interpolated
+        lighting. Defaults to ``None``.
+
+    Returns
+    -------
+    PIL.Image.Image
+        RGBA image with alpha 255 at visible mesh pixels.
+
+    Raises
+    ------
+    ValueError
+        If the projected mesh covers no pixel in the output frame.
+    """
+    triangle_ids_in_front = np.flatnonzero(
+        np.all(vertices[triangles, 2] >= NEAR_PLANE, axis=1))
+    projected, inverse_z = _project_vertices(
+        vertices, width=width, height=height, focal=focal)
+    left, top, right, bottom = padding
+    width += left + right
+    height += top + bottom
+    shading = _vertex_shading(vertices, triangles)
+
+    z_buffer = np.zeros((height, width), dtype=np.float32)
+    illumination = np.zeros_like(z_buffer)
+    visible_triangle_ids = np.zeros(
+        (height, width), dtype=np.int32) if triangle_colors is not None else None
+
+    for triangle_id, indices, region, nearer, (a, b, c), depth in _rasterize_triangles(
+        projected, inverse_z, triangles, triangle_ids_in_front, z_buffer, left=left, top=top,
+    ):
+        za, zb, zc = inverse_z[indices]
         # Perspective-correct interpolation across the winning triangle.
         shade_a, shade_b, shade_c = shading[indices]
         lit = (
@@ -227,6 +376,9 @@ def render_body(
             + c[nearer] * zc * shade_c
         )
         illumination[region][nearer] = lit / depth[nearer]
+
+        if visible_triangle_ids is not None:
+            visible_triangle_ids[region][nearer] = triangle_id
 
     visible = z_buffer > 0
 
@@ -240,8 +392,16 @@ def render_body(
     if background_color is not None:
         rgba[:] = (*background_color, 255)
 
+    colors = np.asarray(body_color)
+
+    if visible_triangle_ids is not None:
+        colors = triangle_colors[visible_triangle_ids[visible]].astype(
+            colors.dtype,
+            copy=False
+        )
+
     rgba[visible, :3] = np.rint(
-        illumination[visible, None] * np.asarray(body_color),
+        illumination[visible, None] * colors
     ).clip(0, 255).astype(np.uint8)
     rgba[visible, 3] = 255
 

@@ -16,6 +16,7 @@ from morphalo.nodes.process import (
     TransposeImage,
 )
 from morphalo.nodes.preprocess.mask_insert_layer import (
+    MaskInsertLayer,
     _place_overlay_on_local_canvas,
     _resize_overlay_to_box,
 )
@@ -428,6 +429,45 @@ def test_mask_insert_layer_place_overlay_preserves_overflow_by_default():
 
     assert origin == (-20.0, 0.0)
     assert canvas.size == (120, 80)
+
+
+def test_mask_insert_layer_can_keep_overlay_outside_mask(tmp_path):
+    mask = np.zeros((64, 64), dtype=bool)
+    mask[18:43, 20:44] = True
+    mask_path = tmp_path / 'mask.png'
+    Image.fromarray(mask.astype(np.uint8) * 255).save(mask_path)
+    overlay_path = tmp_path / 'overlay.png'
+    Image.new('RGBA', (12, 12), color=(200, 80, 40, 160)).save(overlay_path)
+
+    params = {'inset_left': '-25%', 'inset_right': '-25%', 'inset_bottom': '-50%'}
+    with DAG('mask_insert', out_dir=tmp_path):
+        clipped = MaskInsertLayer(
+            name='clipped', path=mask_path, spec={'params': params},
+        )
+        overflow = MaskInsertLayer(
+            name='overflow', path=mask_path,
+            spec={'params': {**params, 'clip_to_mask': False}},
+        )
+        clipped.overlay(position='top', resize='stretch')
+        overflow.overlay(position='top', resize='stretch')
+
+    inputs = {'overlay': {'image': str(overlay_path)}}
+    clipped_result = clipped.run(tmp_path, input=inputs)
+    overflow_result = overflow.run(tmp_path, input=inputs)
+    with Image.open(clipped_result['image']) as image:
+        clipped_pixels = np.array(image)
+    with Image.open(overflow_result['image']) as image:
+        overflow_pixels = np.array(image)
+
+    assert clipped_result['params']['clip_to_mask'] is True
+    assert overflow_result['params']['clip_to_mask'] is False
+    assert clipped_result['rect'] == overflow_result['rect']
+    assert clipped_result['placement'] == overflow_result['placement']
+    assert clipped_pixels.shape == overflow_pixels.shape == (64, 64, 4)
+    np.testing.assert_array_equal(clipped_pixels[mask], overflow_pixels[mask])
+    assert not clipped_pixels[~mask, 3].any()
+    assert overflow_pixels[30, :20, 3].max() == 160
+    assert overflow_pixels[43:, 32, 3].max() == 160
 
 
 def test_image_stack_brightness_changes_rgb_and_preserves_alpha(tmp_path):

@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from morphalo.nodes.preprocess.crop_debug import (
+from morphalo.nodes.preprocess.utils.crop_debug import (
     CropDebugEdgeOverlay,
     CropDebugMaskOverlay,
     LimbTopologyDebugImage,
