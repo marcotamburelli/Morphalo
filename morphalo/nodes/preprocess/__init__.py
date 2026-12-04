@@ -12,6 +12,7 @@ from .mhr_mannequin_render import MHRMannequinRender
 from .sapiens2_segment_crop import Sapiens2SegmentCrop
 from .subject_crop import SubjectCrop
 from .tddfa_face_reconstruction import TDDFAFaceReconstruction
+from .two_view_mesh import TwoViewMesh
 from .visual_reference_selector import VisualReferenceSelector
 
 __all__ = [
@@ -29,5 +30,6 @@ __all__ = [
     'Sapiens2SegmentCrop',
     'SubjectCrop',
     'TDDFAFaceReconstruction',
+    'TwoViewMesh',
     'VisualReferenceSelector',
 ]

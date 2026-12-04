@@ -22,7 +22,7 @@ from morphalo.nodes.common.device import is_cuda_device
 from morphalo.nodes.common.io import load_init_image, write_json_sidecar
 from morphalo.nodes.img import resolve_long_side_size
 from morphalo.nodes.preprocess.utils.body_collision import refine_terminal_collisions
-from morphalo.nodes.preprocess.utils.body_map import body_map_triangle_colors
+from morphalo.nodes.preprocess.utils.body_map import prepare_body_maps
 from morphalo.nodes.preprocess.utils.body_pose_debug import (
     draw_body_pose_overlay,
     save_pose_crop_debug,
@@ -42,7 +42,12 @@ from morphalo.nodes.preprocess.utils.body_shape import (
     rest_neck_axis,
 )
 from morphalo.nodes.preprocess.utils.color_ops import parse_color
-from morphalo.nodes.preprocess.wiring import BodyMapBundle, BodyMapRegistry
+from morphalo.nodes.preprocess.utils.wearable_fit import (
+    fit_wearable, load_wearable, prepare_wearable_body,
+)
+from morphalo.nodes.preprocess.wiring import (
+    BodyMapBundle, BodyMapRegistry, WearableBundle, WearableRegistry,
+)
 from morphalo.nodes.sdxl_resolve import (
     resolve_image_paths,
     resolve_single_image_path,
@@ -394,7 +399,7 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
     as a shirt or a pair of trousers. Specify its projection side and final
     render color in the slot.
 
-    Prepare an RGB PNG of a headless body in a symmetric pose, with the
+    Prepare an RGB PNG of the full body and head in a symmetric pose, with the
     arms angled down and out and the legs separated. Draw it from the front
     for ``side='front'`` or from behind for ``side='back'``. Use a front
     template for ``side='both'``, which also applies its horizontal mirror
@@ -404,33 +409,63 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
 
     - Black (``#000000``) marks the background outside the silhouette.
     - White (``#FFFFFF``) marks body areas this map leaves unpainted.
-    - Pure green (``#00FF00``) marks exactly twelve separate landmark blobs.
-      Place one on each shoulder, elbow, wrist, hip, knee, and ankle.
+    - Pure green (``#00FF00``) marks exactly 17 separate landmark blobs.
+      Place one on each shoulder, elbow, wrist, hip, knee, ankle, eye, and ear,
+      plus one on the nose below the eyes.
     - Gray or any other color marks the area to paint. The slot's ``color``
       supplies the base RGB for that entire area.
 
-    Higher ``depth`` values take precedence where maps overlap. For equal
-    depths, later declarations take precedence. Front and back maps with
-    the same depth and color also join across hidden triangles where both
-    projections agree. Areas left unpainted by every map use ``body_color``.
+    For a rear template, mirror the landmark positions from the matching
+    front view, including the projected eyes and nose. Draw the rear
+    coverage separately. Higher ``depth`` values take precedence where maps
+    overlap. For equal depths, later declarations take precedence. Front
+    and back maps with the same depth and color also join where both
+    projections cover a surface hidden in both views. The renderer samples
+    binary coverage at each visible surface point, so garment edges can
+    cross a triangle. Areas left unpainted by every map use ``body_color``.
+
+    Wearable meshes
+    ---------------
+    Wire one mesh per slot through ``body.wearables.add(...)`` to render
+    accessories such as hair, a helmet, or a coat as 3D geometry. Connect
+    ``TwoViewMesh`` directly, or use ``FileImage`` to load a saved NPZ with its
+    matching landmark JSON beside it. Fitting uses at least three
+    noncollinear named anatomical landmarks from the template.
+
+    Each mesh is fitted to the neutral mannequin with the selected
+    proportions and volume adjustments. The slot's ``mode`` determines
+    how the fitted mesh follows the target pose. ``'body'`` follows the
+    body surface, ``'head'`` follows the head joint rigidly, and ``'hair'``
+    follows the head at the crown and gradually transfers the lengths
+    to the front or rear torso surface. Head and hair modes require
+    both ear landmarks. ``clearance_cm`` controls the requested gap
+    from the fitted surface. Wearables use the colors from their mesh.
 
     Processing flow
     ---------------
     1. Select the largest detected person box in the main image and load
        the InstantHMR runtime.
-    2. If maps are wired, align each template to a canonical view and
-       assign base colors to mesh triangles.
+    2. If maps are wired, align each template's binary coverage mask to
+       its canonical view.
     3. Estimate the target pose, camera and proportions with InstantHMR.
        When reference images are wired, average their usable shape,
        skeletal length and width, and bone-scale coefficients.
     4. If configured, fit body segment directions against MediaPipe in the
        image plane and in relative depth. Use the hip midpoint to align the
        pelvis in the target frame.
-    5. Decode the MHR mesh with the chosen proportions and the target pose.
-       Expand the render canvas when requested, then render with the assigned
-       triangle colors or ``body_color``. Camera depth resolves overlapping
-       surfaces.
-    6. Trim to the visible mesh bounds if requested, then save the shaded
+    5. Decode the MHR mesh with the chosen proportions and the target pose,
+       then apply the terminal collision refinement when available.
+    6. If wearables are wired, evaluate the same shaped body in neutral pose.
+       Align each wearable by its landmarks, fit it to the neutral geometry,
+       and carry it into the final pose using the slot's fitting mode.
+    7. Expand the render canvas when requested and render the body and
+       fitted wearables together. Camera depth resolves occlusion between
+       them. Sample the warped maps on the neutral surface corresponding
+       to each visible body pixel, using ``body_color`` where uncovered.
+       Half illumination preserves the base RGB. Shadows darken it and
+       highlights brighten it by up to 20%. Near-white highlights use a
+       shared RGB gain to stay within the output range.
+    8. Trim to the visible mesh bounds if requested, then save the shaded
        RGBA image and its DAG metadata.
 
     Parameters
@@ -566,6 +601,9 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
     maps : BodyMapRegistry
         Registry for optional coverage maps. Call ``maps.add()`` once
         per template to declare a slot and attach its image provider.
+    wearables : WearableRegistry
+        Registry for optional wearable meshes. Call ``wearables.add()``
+        once per mesh to declare its fitting settings and attach its provider.
 
     Inputs
     ------
@@ -585,6 +623,11 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
         the base color to apply. The optional ``key`` names the slot and
         defaults to a generated name such as ``'map1'``.
         See :meth:`BodyMapRegistry.add` for the full parameter contract.
+    wearable:<key> : dict, optional
+        One mesh and its landmark records. A ``TwoViewMesh`` payload supplies
+        ``mesh`` and ``landmarks``. For a saved mesh, wire a ``FileImage``
+        pointing to the NPZ with a same-stem JSON card beside it.
+        See :meth:`WearableRegistry.add` for slot names and fitting settings.
 
     Outputs
     -------
@@ -592,7 +635,8 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
         ``image`` : str
             PNG path. The base canvas uses the EXIF-oriented target size
             or the size requested by ``long_side``. Canvas operations
-            can expand or trim it. Visible mannequin pixels are opaque.
+            can expand or trim it around the combined body and wearable
+            geometry. Visible mesh pixels are opaque.
         ``canvas_ops`` : list[str]
             Selected canvas operations in execution order.
         ``canvas_padding`` : dict[str, int]
@@ -610,6 +654,11 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
             Applied coverage maps in paint order. Each entry records the slot
             key, resolved image path, side, depth, and RGB color. An empty
             list means the render uses the base body color.
+        ``wearables`` : list[dict], optional
+            Fitted meshes in slot declaration order. Each entry records
+            ``key``, the resolved ``mesh`` path, ``mode``, ``clearance_cm``,
+            and the anatomical ``landmarks`` used for alignment. Present
+            when at least one wearable is fitted.
         ``pose_fit`` : dict, optional
             Status and available diagnostics when a pose task is configured.
             These include the selected MediaPipe world X/Y signs and
@@ -716,14 +765,22 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
         trousers >> body.maps.add(depth=0, side='both', color='#444957')
         shirt_front >> body.maps.add(depth=1, side='front', color='#93394f')
         shirt_back >> body.maps.add(depth=1, side='back', color='#93394f')
+
+    Add a reconstructed hair mesh to the same mannequin.
+
+    .. code-block:: python
+
+        hair_mesh >> body.wearables.add(key='hair', mode='hair')
     """
 
     spec: SpecInput = field(default_factory=dict)
     maps: BodyMapRegistry = field(init=False, repr=False, compare=False)
+    wearables: WearableRegistry = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         super().__post_init__()
         self.maps = BodyMapRegistry(owner=self)
+        self.wearables = WearableRegistry(owner=self)
 
     @property
     def uses_cuda(self) -> bool:
@@ -769,6 +826,7 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
             input=input,
         )
         maps = BodyMapBundle(self.maps.specs, node_id=self.id, input=input)
+        wearables = WearableBundle(self.wearables.specs, node_id=self.id, input=input)
 
         source_paths = []
 
@@ -825,11 +883,7 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
             rig_path=cfg.rig_path,
             device=cfg.device,
         )
-        triangle_colors = body_map_triangle_colors(
-            runtime=runtime,
-            maps=maps,
-            body_color=cfg.body_color
-        ) if maps.layers else None
+        body_maps = prepare_body_maps(runtime, maps) if maps.layers else None
         target = runtime.estimate(target_rgb, target_bbox)
 
         # Collect proportions in the shared MHR basis. Reuse the target estimate
@@ -940,13 +994,43 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
             )
             pose_fit['terminal_collisions'] = collisions
 
+        triangles = runtime.faces
+        triangle_colors = None
+        fitted_items = []
+        if wearables.items:
+            neutral = prepare_wearable_body(runtime, target, proportions, mesh, vertices)
+            vertex_parts = [vertices]
+            triangle_parts = [triangles]
+            color_parts = [np.broadcast_to(cfg.body_color, (len(triangles), 3))]
+            offset = len(vertices)
+            for slot, path, anchors in wearables.items:
+                try:
+                    object_vertices, object_triangles, object_colors = load_wearable(path)
+                    fitted, matched = fit_wearable(
+                        object_vertices, anchors, neutral,
+                        mode=slot.mode, clearance_cm=slot.clearance_cm,
+                    )
+                except ValueError as exc:
+                    raise ValueError(f"'{self.id}': {slot.input_id}: {exc}") from exc
+                vertex_parts.append(fitted)
+                triangle_parts.append(object_triangles.astype(np.int64) + offset)
+                color_parts.append(object_colors)
+                offset += len(fitted)
+                fitted_items.append({
+                    'key': slot.key, 'mesh': str(path), 'mode': slot.mode,
+                    'clearance_cm': slot.clearance_cm, 'landmarks': matched,
+                })
+            vertices = np.concatenate(vertex_parts)
+            triangles = np.concatenate(triangle_parts)
+            triangle_colors = np.concatenate(color_parts)
+
         render_focal = target.focal_length * render_scale
         padding = (0, 0, 0, 0)
 
         if 'fit_canvas' in cfg.canvas_ops:
             padding = fit_body_canvas(
                 vertices,
-                runtime.faces,
+                triangles,
                 width=render_width,
                 height=render_height,
                 focal=render_focal,
@@ -955,7 +1039,7 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
         trim = 'trim' in cfg.canvas_ops
         image = render_body(
             vertices,
-            runtime.faces,
+            triangles,
             width=render_width,
             height=render_height,
             focal=render_focal,
@@ -963,6 +1047,7 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
             background_color=None if trim else cfg.background_color,
             padding=padding,
             triangle_colors=triangle_colors,
+            sample_colors=body_maps.sample_colors if body_maps is not None else None,
         )
         trim_bbox = None
 
@@ -997,6 +1082,9 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
                 for spec, path in maps.layers
             ],
         }
+
+        if fitted_items:
+            output['wearables'] = fitted_items
 
         if pose_fit is not None:
             output['pose_fit'] = pose_fit

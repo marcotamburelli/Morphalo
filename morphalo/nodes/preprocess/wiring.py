@@ -1,12 +1,14 @@
 """
-Declare and resolve image attachments for preprocessing nodes.
+Declare and resolve attachments for preprocessing nodes.
 
 Registries describe the inputs and their roles while a DAG is built.
 Bundles resolve the payloads supplied to those inputs at runtime.
 """
 
+import json
 from dataclasses import dataclass
-from numbers import Integral
+from math import isfinite
+from numbers import Integral, Real
 from pathlib import Path
 
 from morphalo.dag import AttachmentSink, NodeRef
@@ -317,17 +319,19 @@ class BodyMapRegistry:
 
         Connect an upstream provider, such as ``FileImage``, with ``>>``.
         Each slot receives one image under ``body_map:<key>``. Use a
-        headless white body silhouette on black, with 12 green landmark
-        blobs (``#00FF00``) at the shoulders, elbows, wrists, hips, knees,
-        and ankles. Gray or other colors mark the area to paint.
-        The renderer aligns this area to the mannequin mesh and applies
-        the supplied render color to the covered triangles.
+        white silhouette of the full body and head on black, with 17 green
+        landmark blobs (``#00FF00``) at the shoulders, elbows, wrists, hips,
+        knees, ankles, eyes, ears, and nose. On rear templates, use the
+        mirrored positions of those same landmarks. Gray or other colors
+        mark the area to paint.
+        The renderer aligns this area to the neutral mannequin and samples
+        its binary coverage at each visible body pixel.
 
         Parameters
         ----------
         depth : int
             Layer priority. Maps are applied in ascending depth order.
-            Where maps cover the same triangle, the highest depth wins.
+            Where maps cover the same surface point, the highest depth wins.
             At equal depth, the last declared slot takes precedence.
         side : {'front', 'back', 'both'}
             View used to project the coverage onto the mesh. Use
@@ -378,7 +382,8 @@ class BodyMapRegistry:
             raise ValueError(f"'{node_id}': body map depth must be an integer")
 
         if side not in ('front', 'back', 'both'):
-            raise ValueError(f"'{node_id}': body map side must be front, back, or both")
+            raise ValueError(
+                f"'{node_id}': body map side must be front, back, or both")
 
         rgb = parse_color(color, node_id=f'{node_id}: body map color')
 
@@ -451,3 +456,243 @@ class BodyMapBundle:
                 )
 
             self.layers.append((spec, paths[0]))
+
+
+@dataclass(frozen=True)
+class WearableSpec:
+    """
+    Store the fitting settings for one wearable mesh slot.
+
+    Attributes
+    ----------
+    key : str
+        Slot identifier, unique within the owning mannequin node.
+    mode : {'body', 'head', 'hair'}
+        Strategy for fitting the mesh and carrying it into the target pose.
+    clearance_cm : float
+        Requested gap between the mesh and the mannequin, in centimetres.
+    """
+
+    key: str
+    mode: str
+    clearance_cm: float
+
+    @property
+    def input_id(self) -> str:
+        """Return the DAG input identifier of the form ``wearable:<key>``."""
+        return f'wearable:{self.key}'
+
+
+class WearableRegistry:
+    """
+    Registry for wearable meshes attached to a mannequin render node.
+
+    Access the registry through ``body.wearables``. During DAG construction,
+    :meth:`add` declares a slot and returns a sink for an upstream mesh
+    provider. At runtime, :class:`WearableBundle` resolves the mesh and its
+    landmark records for each slot.
+
+    Parameters
+    ----------
+    owner : NodeRef
+        DAG node that receives the declared wearable inputs.
+
+    Attributes
+    ----------
+    specs : tuple[WearableSpec, ...]
+        Snapshot of the registered slots in declaration order.
+    """
+
+    def __init__(self, owner: NodeRef):
+        self._owner = owner
+        self._specs: dict[str, WearableSpec] = {}
+        self._counter = 0
+
+    @property
+    def specs(self) -> tuple[WearableSpec, ...]:
+        """Return the registered wearable slots in declaration order."""
+        return tuple(self._specs.values())
+
+    # TODO: Separate fitting region from rigid or deformable pose transfer.
+    # Infer the region from the landmarks and mesh coverage when possible.
+    # Account for mixed attachments such as long hair or articulated armor.
+    def add(
+        self,
+        *,
+        key: str | None = None,
+        mode: str = 'body',
+        clearance_cm: float = 0.6,
+    ) -> AttachmentSink:
+        """
+        Declare a wearable mesh slot and return its attachment sink.
+
+        Connect a ``TwoViewMesh`` node with ``>>``. To reuse a saved mesh,
+        connect a ``FileImage`` pointing to its NPZ and keep the matching
+        landmark JSON card beside it with the same filename stem.
+
+        The renderer aligns the wearable to the neutral mannequin using
+        the registered XY positions of at least three noncollinear named
+        anatomical landmarks. The chosen mode determines how the fitted
+        mesh follows the target pose. The renderer draws the wearable and
+        body together, with depth determining which surface is visible.
+
+        Parameters
+        ----------
+        key : str or None, optional
+            Unique slot identifier within the mannequin node. A supplied
+            key must be nonempty and free of leading or trailing whitespace.
+            With ``None`` (the default), generate keys such as ``'mesh1'``
+            and ``'mesh2'``, skipping keys already in use.
+        mode : {'body', 'head', 'hair'}, optional
+            Fitting and pose transfer strategy. Defaults to ``'body'``.
+
+            - ``'body'`` fits the mesh to the front and rear body surfaces
+              and follows their deformation in the target pose. Use it
+              for wearables that move with the torso or limbs.
+            - ``'head'`` fits the mesh around the head and moves it rigidly
+              with the head joint. Use it for a hat or helmet. Fitting
+              uses facial landmarks, including both ears.
+            - ``'hair'`` fits the crown around the head and gradually
+              transfers the lengths to the corresponding front or rear
+              torso surface. Fitting uses the available body and facial
+              landmarks and requires both ears.
+        clearance_cm : float, optional
+            Requested clearance from the fitted surface in centimetres.
+            Must be finite and nonnegative. Defaults to 0.6 cm.
+
+        Returns
+        -------
+        AttachmentSink
+            Sink bound to the owning mannequin node and its
+            ``wearable:<key>`` input.
+
+        Raises
+        ------
+        ValueError
+            If the mode or clearance is invalid, or if the key has an
+            invalid type or format or is already in use.
+
+        Examples
+        --------
+        Attach a reconstructed hair mesh and reuse a helmet saved with
+        its landmark card.
+
+        .. code-block:: python
+
+            hair_mesh >> body.wearables.add(key='hair', mode='hair')
+            helmet = FileImage(name='helmet_mesh', path='meshes/helmet.npz')
+            helmet >> body.wearables.add(
+                key='helmet', mode='head', clearance_cm=1.0,
+            )
+        """
+        node_id = self._owner.id
+
+        if mode not in ('body', 'head', 'hair'):
+            raise ValueError(
+                f"'{node_id}': wearable mode must be body, head, or hair"
+            )
+
+        if (
+            not isinstance(clearance_cm, Real)
+            or isinstance(clearance_cm, bool)
+            or not isfinite(clearance_cm)
+            or clearance_cm < 0
+        ):
+            raise ValueError(
+                f"'{node_id}': wearable clearance_cm must be finite and nonnegative")
+        if key is None:
+            while key is None or key in self._specs:
+                self._counter += 1
+                key = f'mesh{self._counter}'
+        elif not isinstance(key, str) or not key or key.strip() != key:
+            raise ValueError(f"'{node_id}': invalid wearable key {key!r}")
+        elif key in self._specs:
+            raise ValueError(f"'{node_id}': duplicate wearable key {key!r}")
+
+        spec = WearableSpec(key, mode, float(clearance_cm))
+        self._specs[key] = spec
+
+        return AttachmentSink(name=spec.input_id, target=self._owner, input_id=spec.input_id)
+
+
+class WearableBundle:
+    """
+    Resolve wearable mesh paths and landmark records at runtime.
+
+    For a ``TwoViewMesh`` payload, use the landmark records provided with
+    the mesh path. If the records are absent, read them from the metadata
+    card or the JSON file beside the NPZ. A saved mesh wired through
+    ``FileImage`` uses the JSON file beside the NPZ.
+
+    Parameters
+    ----------
+    specs : tuple[WearableSpec, ...]
+        Slots declared in :attr:`WearableRegistry.specs`.
+    node_id : str
+        Identifier of the owning node, included in errors.
+    input : dict or None
+        Runtime payloads keyed by each slot's ``wearable:<key>`` identifier.
+
+    Attributes
+    ----------
+    items : list[tuple[WearableSpec, pathlib.Path, dict]]
+        Slot settings, resolved NPZ path, and landmark records keyed by
+        view and anatomical name, in declaration order.
+
+    Raises
+    ------
+    ValueError
+        If a slot lacks a valid mesh path or landmark dictionary.
+    FileNotFoundError
+        If the mesh or required landmark card does not exist.
+    json.JSONDecodeError
+        If the landmark card contains invalid JSON.
+    """
+
+    def __init__(self, specs: tuple[WearableSpec, ...], *, node_id: str, input: dict | None):
+        self.items: list[tuple[WearableSpec, Path, dict]] = []
+        for spec in specs:
+            label = f"'{node_id}': {spec.input_id}"
+            payload = (input or {}).get(spec.input_id) or {}
+
+            if not isinstance(payload, dict):
+                raise ValueError(f'{label} requires a mesh payload')
+
+            mesh = payload.get('mesh') or payload.get('image')
+
+            if not isinstance(mesh, (str, Path)):
+                raise ValueError(
+                    f'{label} requires a TwoViewMesh output or one mesh NPZ')
+            path = Path(mesh).expanduser().resolve()
+
+            if path.suffix.lower() != '.npz':
+                raise ValueError(
+                    f'{label} requires a mesh NPZ, got {path.name}')
+
+            if not path.is_file():
+                raise FileNotFoundError(f'{label}: mesh not found: {path}')
+
+            landmarks = payload.get('landmarks')
+
+            if landmarks is None:
+                card = Path(
+                    payload.get('metadata')
+                    or path.with_suffix('.json')
+                )
+
+                # FileImage writes a card of its own. A saved mesh has its landmarks
+                # in the card beside the NPZ.
+                if 'mesh' not in payload:
+                    card = path.with_suffix('.json')
+
+                with card.expanduser().open(encoding='utf-8') as file:
+
+                    data = json.load(file)
+                landmarks = data.get('landmarks') if isinstance(
+                    data, dict) else None
+
+            if not isinstance(landmarks, dict):
+                raise ValueError(
+                    f'{label} requires landmark data from TwoViewMesh')
+
+            self.items.append((spec, path, landmarks))

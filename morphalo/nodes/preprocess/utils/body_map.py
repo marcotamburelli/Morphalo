@@ -11,15 +11,41 @@ from scipy.spatial import QhullError
 import torch
 
 from morphalo.nodes.common.io import load_init_image
+from morphalo.nodes.preprocess.utils.body_pose_fit import HEAD_VERTICES
 from morphalo.nodes.preprocess.utils.body_render import orthographic_triangle_ids
-from morphalo.nodes.preprocess.wiring import BodyMapBundle
+from morphalo.nodes.preprocess.wiring import BodyMapBundle, BodyMapSpec
 from third_party.instanthmr.runtime import InstantHMRRuntime
 
 
 LANDMARK_COLOR = (0, 255, 0)
 JOINTS = ('uparm', 'lowarm', 'wrist', 'upleg', 'lowleg', 'foot')
-REFERENCE_HEIGHT = 896
+HEAD_POINTS = ('nose', 'l_eye', 'r_eye', 'l_ear', 'r_ear')
+LANDMARK_COUNT = 2 * len(JOINTS) + len(HEAD_POINTS)
+REFERENCE_HEIGHT = 1024
 CONTOUR_SAMPLES = 9
+HEAD_SUPERSAMPLING = 4
+
+
+@dataclass(frozen=True)
+class HeadProjection:
+    """
+    Store a higher-resolution projection of the head.
+
+    Attributes
+    ----------
+    triangle_ids : numpy.ndarray
+        Global triangle indices in the supersampled view, with ``-1``
+        for background.
+    bounds : tuple[int, int, int]
+        Left, right, and bottom edges in the base view. The top edge is
+        zero. Right and bottom are exclusive.
+    depth : numpy.ndarray
+        Visible depths in the supersampled view.
+    """
+
+    triangle_ids: np.ndarray
+    bounds: tuple[int, int, int]
+    depth: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -34,18 +60,22 @@ class ReferenceView:
     control_points : numpy.ndarray
         Landmark and contour positions of shape ``(N, 2)`` in (x, y)
         pixel order, used to align the template to the view.
-    visible_counts : numpy.ndarray
-        Number of visible pixels per triangle, in mesh triangle order.
-    triangle_centers : numpy.ndarray
-        Projected triangle centers of shape ``(T, 2)`` in (x, y) pixel
-        order, including triangles hidden from this view. Triangles
-        excluded by the neck cut use ``(-1, -1)``.
+    projected : numpy.ndarray
+        Reference vertex coordinates in (pixel X, pixel Y, depth) order.
+    depth : numpy.ndarray
+        Visible depths in the base view, with negative infinity for background.
+    depth_tolerance : float
+        Width of one reference pixel in the units of the depth buffer.
+    head : HeadProjection or None
+        Higher-resolution visibility samples for the small head triangles.
     """
 
     triangle_ids: np.ndarray
     control_points: np.ndarray
-    visible_counts: np.ndarray
-    triangle_centers: np.ndarray
+    projected: np.ndarray
+    depth: np.ndarray
+    depth_tolerance: float
+    head: HeadProjection | None = None
 
 
 def _map_masks(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -65,21 +95,21 @@ def _map_masks(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     -------
     tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]
         Boolean silhouette and coverage masks of shape ``(height, width)``,
-        followed by 12 marker centroids in (x, y) pixel order.
+        followed by 17 marker centroids in (x, y) pixel order.
 
     Raises
     ------
     ValueError
-        If the image does not contain exactly 12 separate green blobs.
+        If the image does not contain exactly 17 separate green blobs.
     """
     markers = (rgb == LANDMARK_COLOR).all(axis=2)
     count, _, _, centers = cv2.connectedComponentsWithStats(
         markers.astype(np.uint8), connectivity=8,
     )
 
-    if count != 13:
+    if count - 1 != LANDMARK_COUNT:
         raise ValueError(
-            f'expected 12 separate green landmarks, found {count - 1}'
+            f'expected {LANDMARK_COUNT} separate green landmarks, found {count - 1}'
         )
 
     silhouette = np.any(rgb != 0, axis=2)
@@ -104,15 +134,16 @@ def _label_markers(
     """
     Assign anatomical joint names to the landmark centroids.
 
-    Match markers across the silhouette's horizontal midpoint and classify
-    each pair by height and distance from that midpoint.
+    Order the five uppermost markers across the face from ear to ear.
+    Match the remaining body markers across the silhouette midpoint and
+    classify each pair by height and distance from that midpoint.
 
     Parameters
     ----------
     silhouette : numpy.ndarray
-        Boolean mask of the headless body in an open-arm pose with legs apart.
+        Boolean mask of the full body in an open-arm pose with legs apart.
     centers : numpy.ndarray
-        Landmark centroids of shape ``(12, 2)`` in (x, y) pixel order.
+        Landmark centroids of shape ``(17, 2)`` in (x, y) pixel order.
     side : {'front', 'back'}
         Template view used to convert image sides into anatomical sides.
 
@@ -124,11 +155,18 @@ def _label_markers(
     Raises
     ------
     ValueError
-        If either half has a marker count other than six or the matched
-        pairs fail the expected anatomical ordering.
+        If the body or head markers fail the expected anatomical ordering.
     """
     left_edge, right_edge = np.flatnonzero(silhouette.any(axis=0))[[0, -1]]
     axis = (left_edge + right_edge) / 2
+    ordered_centers = centers[np.argsort(centers[:, 1])]
+    head, centers = np.split(ordered_centers, [len(HEAD_POINTS)])
+    head = head[np.argsort(head[:, 0])]
+
+    if not (np.diff(head[:, 0]) > 0).all() or head[2, 1] <= head[[1, 3], 1].max():
+        raise ValueError(
+            'expected head landmarks ordered ear, eye, nose, eye, ear')
+
     left = centers[centers[:, 0] < axis]
     right = centers[centers[:, 0] > axis]
 
@@ -164,11 +202,18 @@ def _label_markers(
     ordered = np.concatenate((arms, legs))
     image_sides = ('r', 'l') if side == 'front' else ('l', 'r')
 
-    return {
+    landmarks = {
         f'{anatomical_side}_{joint}': pair[column]
         for column, anatomical_side in enumerate(image_sides)
         for joint, pair in zip(JOINTS, ordered)
     }
+    image_left, image_right = image_sides
+    head_names = (
+        f'{image_left}_ear', f'{image_left}_eye', 'nose',
+        f'{image_right}_eye', f'{image_right}_ear',
+    )
+    landmarks.update(zip(head_names, head))
+    return landmarks
 
 
 def _outline(silhouette: np.ndarray) -> np.ndarray:
@@ -420,16 +465,16 @@ def _control_points(
     Parameters
     ----------
     silhouette : numpy.ndarray
-        Boolean mask of the headless body.
+        Boolean mask of the body and head.
     joints : dict[str, numpy.ndarray]
-        Landmark coordinates keyed by MHR joint name.
+        Landmark coordinates keyed by anatomical name.
     side : {'front', 'back'}
         View used to select anatomical sides in contour traversal order.
 
     Returns
     -------
     numpy.ndarray
-        Points of shape ``(N, 2)`` in (x, y) pixel order. The 12 anatomical
+        Points of shape ``(N, 2)`` in (x, y) pixel order. The 17 anatomical
         landmarks come first, followed by samples around the outline.
 
     Raises
@@ -443,7 +488,21 @@ def _control_points(
     left, left_knee = _side_outline(contour, joints, left_side, -1)
     right, right_knee = _side_outline(contour, joints, right_side, 1)
     crotch = _highest(contour, left_knee, right_knee)
-    anchors = [*left, crotch, *reversed(right)]
+    crown = _highest(contour, right[0], left[0])
+    right_head = _arc(right[0], crown, len(contour))[1:-1]
+    left_head = _arc(crown, left[0], len(contour))[1:-1]
+
+    if not right_head.size or not left_head.size:
+        raise ValueError(
+            'head contour must extend from both shoulders to the crown')
+
+    right_ear = right_head[np.linalg.norm(
+        contour[right_head] - joints[f'{right_side}_ear'], axis=1,
+    ).argmin()]
+    left_ear = left_head[np.linalg.norm(
+        contour[left_head] - joints[f'{left_side}_ear'], axis=1,
+    ).argmin()]
+    anchors = [*left, crotch, *reversed(right), right_ear, crown, left_ear]
     lengths = np.diff([*anchors, anchors[0]]) % len(contour)
 
     if (lengths == 0).any() or lengths.sum() != len(contour):
@@ -451,15 +510,9 @@ def _control_points(
             'landmarks do not follow the expected anatomical contour order'
         )
 
-    points = [
-        np.stack(
-            [
-                joints[f'{anatomy}_{joint}']
-                for anatomy in ('l', 'r')
-                for joint in JOINTS
-            ]
-        )
-    ]
+    body_names = [f'{anatomy}_{joint}' for anatomy in (
+        'l', 'r') for joint in JOINTS]
+    points = [np.stack([joints[name] for name in (*body_names, *HEAD_POINTS)])]
 
     for start, end in zip(anchors, anchors[1:] + anchors[:1]):
         arc = contour[_arc(start, end, len(contour))]
@@ -496,8 +549,9 @@ def _neutral_geometry(
     Returns
     -------
     tuple[numpy.ndarray, dict[str, numpy.ndarray]]
-        Vertices of shape ``(V, 3)`` in mesh order and joint centers keyed
-        by MHR joint name. Both use MHR coordinates in centimetres.
+        Vertices of shape ``(V, 3)`` in mesh order and anatomical landmarks
+        keyed by name. The neck joint delimits the supersampled head region.
+        Both arrays use MHR coordinates in centimetres.
     """
     rig = runtime.rig
     rest = rig.character_torch.mesh.rest_vertices
@@ -513,75 +567,103 @@ def _neutral_geometry(
         for joint in JOINTS
     ] + ['c_neck']
     joints = state[0, [names.index(name) for name in wanted], :3].numpy()
+    vertices = vertices[0].numpy()
+    landmarks = dict(zip(wanted, joints))
+    landmarks.update(zip(HEAD_POINTS, vertices[HEAD_VERTICES]))
 
-    return vertices[0].numpy(), dict(zip(wanted, joints))
+    return vertices, landmarks
+
+
+def _head_projection(
+    projected: np.ndarray,
+    depth: np.ndarray,
+    triangles: np.ndarray,
+    neck_row: float,
+) -> HeadProjection:
+    """Rasterize the part of the view above the neck at subpixel resolution."""
+    bottom = int(np.ceil(neck_row))
+
+    ids = np.flatnonzero((projected[triangles, 1] < bottom).any(axis=1))
+
+    x = projected[triangles[ids], 0]
+    left = int(np.floor(x.min()))
+    right = int(np.ceil(x.max())) + 1
+    scale = HEAD_SUPERSAMPLING
+    detailed_depth = np.empty((bottom * scale, (right - left) * scale), dtype=np.float32)
+
+    # Align each block of subpixels to its nearest pixel in the base view.
+    detailed = (projected - (left, 0) + 0.5) * scale - 0.5
+    visible_ids = orthographic_triangle_ids(
+        detailed.astype(np.float32),
+        depth,
+        triangles[ids],
+        width=(right - left) * scale,
+        height=bottom * scale,
+        depth_buffer=detailed_depth,
+    )
+    visible = visible_ids >= 0
+    visible_ids[visible] = ids[visible_ids[visible]]
+
+    return HeadProjection(visible_ids, (left, right, bottom), detailed_depth)
 
 
 def _reference_view(
     vertices: np.ndarray,
     joints: dict[str, np.ndarray],
     triangles: np.ndarray,
-    shoulders: np.ndarray,
     side: str,
 ) -> ReferenceView:
     """
     Rasterize the canonical mesh from one side and sample its outline.
 
-    Limit the silhouette to the base of the neck and retain the shoulder
-    surface above that height where the rig assigns it to the shoulders.
+    Project the full mesh and its anatomical landmarks into the same
+    frame. The rear view mirrors the front view's horizontal axis.
 
     Parameters
     ----------
     vertices : numpy.ndarray
         Neutral mesh vertices of shape ``(V, 3)`` in MHR coordinates.
     joints : dict[str, numpy.ndarray]
-        Joint centers in the same coordinates, including ``c_neck``.
+        Body and head landmarks in the same coordinate system.
     triangles : numpy.ndarray
         Zero-based vertex indices of shape ``(T, 3)``.
-    shoulders : numpy.ndarray
-        Boolean mask of triangles primarily influenced by shoulder bones.
     side : {'front', 'back'}
         Anatomical view that determines the camera direction.
 
     Returns
     -------
     ReferenceView
-        Visible triangle IDs, warp control points, and pixel counts per triangle.
+        Reference coordinates, visible depths, and warp control points.
     """
     direction = 1 if side == 'front' else -1
     axes = np.array((direction, -1), dtype=np.float32)
     xy = vertices[:, :2] * axes
-    neck = -joints['c_neck'][1]
-    body_ids = np.flatnonzero((xy[triangles, 1] >= neck).any(axis=1) | shoulders)
-    low = np.array((xy[:, 0].min(), xy[triangles[body_ids], 1].min()), dtype=np.float32)
+    low = xy.min(axis=0)
     high = xy.max(axis=0)
     scale = (REFERENCE_HEIGHT - 2) / (high[1] - low[1])
     width = int(np.ceil((high[0] - low[0]) * scale)) + 3
-    projected = (xy - low) * scale + (1, 1)
+    projected = ((xy - low) * scale + (1, 1)).astype(np.float32)
+    vertex_depth = vertices[:, 2] * direction
+    depth = np.empty((REFERENCE_HEIGHT, width), dtype=np.float32)
     ids = orthographic_triangle_ids(
-        projected.astype(np.float32),
-        vertices[:, 2] * direction,
-        triangles[body_ids],
+        projected,
+        vertex_depth,
+        triangles,
         width=width,
         height=REFERENCE_HEIGHT,
+        depth_buffer=depth,
     )
-    visible = ids >= 0
-    ids[visible] = body_ids[ids[visible]]
-    neck_row = (neck - low[1]) * scale + 1
-    above_neck = np.arange(REFERENCE_HEIGHT)[:, None] < neck_row
-    ids[visible & above_neck & ~shoulders[ids]] = -1
-    ids[0] = -1
     visible = ids >= 0
     points = {
         name: (joint[:2] * axes - low) * scale + 1
         for name, joint in joints.items()
     }
     controls = _control_points(visible, points, side)
-    counts = np.bincount(ids[visible], minlength=len(triangles))
-    centers = projected[triangles].mean(axis=1)
-    centers[(centers[:, 1] < neck_row) & ~shoulders] = -1
+    head = _head_projection(projected, vertex_depth, triangles, points['c_neck'][1])
 
-    return ReferenceView(ids, controls, counts, centers)
+    return ReferenceView(
+        ids, controls, np.column_stack((projected, vertex_depth)), depth, 1 / scale, head,
+    )
 
 
 def _warp_coverage(
@@ -662,155 +744,181 @@ def _warp_coverage(
     return covered
 
 
-def _shoulder_triangles(runtime: InstantHMRRuntime) -> np.ndarray:
-    """
-    Identify the shoulder surface using MHR skinning weights.
+def _reference_samples(view, triangle_ids, indices, weights):
+    """Locate binary mask pixels and test visibility at each neutral surface point."""
+    points = np.einsum('ni,nij->nj', weights, view.projected[indices])
+    x, y = np.rint(points[:, :2]).astype(np.intp).T
+    height, width = view.depth.shape
+    x = x.clip(0, width - 1)
+    y = y.clip(0, height - 1)
+    reference_ids = view.triangle_ids[y, x]
+    reference_depth = view.depth[y, x]
+    tolerance = np.full(len(x), view.depth_tolerance, dtype=np.float32)
 
-    Parameters
-    ----------
-    runtime : InstantHMRRuntime
-        Loaded rig supplying the skinning weights and mesh topology.
-
-    Returns
-    -------
-    numpy.ndarray
-        Boolean array in mesh triangle order. A triangle belongs to the
-        shoulders when its mean clavicle and upper-arm weight exceeds 0.5.
-    """
-    joints, weights = (tensor.numpy() for tensor in runtime.rig.get_lbsw())
-    shoulder_bones = np.array([
-        name.startswith(('l_clavicle', 'r_clavicle', 'l_uparm', 'r_uparm'))
-        for name in runtime.rig.get_joint_names()
-    ])
-    shoulder_weights = (weights * shoulder_bones[joints]).sum(axis=1)
-    return shoulder_weights[runtime.faces].mean(axis=1) > 0.5
-
-
-def _hidden_coverage(view: ReferenceView, covered: np.ndarray) -> np.ndarray:
-    """
-    Sample coverage for triangles without visible pixels in one view.
-
-    Projected centers at the silhouette edge can use a neighboring body
-    pixel to account for subpixel rasterization.
-
-    Parameters
-    ----------
-    view : ReferenceView
-        Canonical projection with triangle centers and visibility counts.
-    covered : numpy.ndarray
-        Warped boolean coverage mask in reference pixel coordinates.
-
-    Returns
-    -------
-    numpy.ndarray
-        Boolean array in mesh triangle order, true where an unobserved
-        triangle's projected center falls inside the garment coverage.
-    """
-    x, y = np.rint(view.triangle_centers).astype(np.intp).T
-    height, width = covered.shape
-    valid = (view.visible_counts == 0) & (x >= 0) & (x < width) & (y >= 0) & (y < height)
-    hidden = np.zeros(len(x), dtype=bool)
-    hidden[valid] = covered[y[valid], x[valid]]
-    background = view.triangle_ids < 0
-    indices = np.flatnonzero(valid)
-    along_outline = indices[background[y[indices], x[indices]]]
-
-    if along_outline.size:
-        # A grazing triangle can project between pixel centers at the
-        # silhouette. Allow an adjacent pixel to supply its coverage.
-        distances, nearest = distance_transform_edt(background, return_indices=True)
-        rows, columns = y[along_outline], x[along_outline]
-        hidden[along_outline] = (
-            (distances[rows, columns] <= np.sqrt(2))
-            & covered[tuple(nearest[:, rows, columns])]
+    if view.head is not None:
+        head = view.head
+        left, right, bottom = head.bounds
+        detailed = (
+            (points[:, :2] - (left, 0) + 0.5) * HEAD_SUPERSAMPLING - 0.5
         )
+        hx, hy = np.rint(detailed).astype(np.intp).T
+        inside = (
+            (hx >= 0) & (hy >= 0)
+            & (hx < (right - left) * HEAD_SUPERSAMPLING)
+            & (hy < bottom * HEAD_SUPERSAMPLING)
+        )
+        reference_ids[inside] = head.triangle_ids[hy[inside], hx[inside]]
+        reference_depth[inside] = head.depth[hy[inside], hx[inside]]
+        tolerance[inside] /= HEAD_SUPERSAMPLING
 
-    return hidden
+    missing = (view.triangle_ids[y, x] < 0) | (reference_ids < 0)
+
+    if missing.any():
+        # A silhouette point can round onto the background, especially
+        # on a grazing triangle. Keep the nearest covered sample locally.
+        nearest = distance_transform_edt(
+            view.triangle_ids < 0, return_distances=False, return_indices=True,
+        )
+        near_y, near_x = nearest[:, y[missing], x[missing]]
+        close = (near_y - y[missing]) ** 2 + (near_x - x[missing]) ** 2 <= 2
+        repaired = np.flatnonzero(missing)[close]
+        x[repaired], y[repaired] = near_x[close], near_y[close]
+
+        unobserved = reference_ids[repaired] < 0
+        fallback = repaired[unobserved]
+        reference_ids[fallback] = view.triangle_ids[y[fallback], x[fallback]]
+        reference_depth[fallback] = view.depth[y[fallback], x[fallback]]
+        tolerance[fallback] = view.depth_tolerance
+
+    visible = (reference_ids >= 0) & (
+        (reference_ids == triangle_ids) | (points[:, 2] >= reference_depth - tolerance)
+    )
+
+    return y, x, visible
 
 
-def body_map_triangle_colors(
-    runtime: InstantHMRRuntime,
-    maps: BodyMapBundle,
-    body_color: tuple[int, int, int],
-) -> np.ndarray:
+@dataclass(frozen=True)
+class BodyMapProjection:
     """
-    Transfer coverage maps to the canonical mesh and assign triangle colors.
+    Store warped binary garment masks and the neutral projections used to sample them.
 
-    Fit each template to the orthographic view specified by its slot.
-    A map with ``side='both'`` uses the original image at the front and
-    its horizontal mirror at the back. Apply layers in the bundle's
-    paint order so later layers take precedence on overlapping triangles.
-    Front and back maps at the same depth and color also cover hidden
-    triangles where both projections agree.
-    The resulting colors use the same triangle indices as the posed mesh.
+    Attributes
+    ----------
+    triangles : numpy.ndarray
+        Vertex indices of shape ``(T, 3)`` in body mesh order.
+    views : dict[str, ReferenceView]
+        Neutral reference views used by the registered maps.
+    layers : list[tuple[BodyMapSpec, dict[str, numpy.ndarray]]]
+        Slot settings and warped masks keyed by view, in paint order.
+    """
+
+    triangles: np.ndarray
+    views: dict[str, ReferenceView]
+    layers: list[tuple[BodyMapSpec, dict[str, np.ndarray]]]
+
+    def sample_colors(
+        self, triangle_ids: np.ndarray, weights: np.ndarray, colors: np.ndarray,
+    ) -> np.ndarray:
+        """
+        Paint visible body pixels using their corresponding neutral surface points.
+
+        Parameters
+        ----------
+        triangle_ids : numpy.ndarray
+            Winning triangle indices in render pixel order. Wearable
+            triangles follow the body triangles in this index space.
+        weights : numpy.ndarray
+            Perspective-correct barycentric weights of shape ``(P, 3)``.
+        colors : numpy.ndarray
+            Base RGB colors of shape ``(P, 3)``, including wearable colors.
+
+        Returns
+        -------
+        numpy.ndarray
+            Per-pixel RGB colors. Layers choose a single base color at
+            each pixel, in declaration and depth order.
+        """
+        body = triangle_ids < len(self.triangles)
+
+        if not body.any():
+            return colors
+
+        ids = triangle_ids[body]
+        indices = self.triangles[ids]
+        weights = weights[body]
+        samples = {
+            side: _reference_samples(view, ids, indices, weights)
+            for side, view in self.views.items()
+        }
+        painted = colors[body]
+        hidden_layers = {}
+
+        for spec, masks in self.layers:
+            hidden = hidden_layers.setdefault((spec.depth, spec.color), {})
+
+            for side, mask in masks.items():
+                y, x, visible = samples[side]
+                covered = mask[y, x]
+                painted[covered & visible] = spec.color
+                hidden_coverage = covered & ~visible
+                if side in hidden:
+                    hidden[side] |= hidden_coverage
+                else:
+                    hidden[side] = hidden_coverage
+
+            if 'front' in hidden and 'back' in hidden:
+                painted[hidden['front'] & hidden['back']] = spec.color
+
+        result = colors.copy()
+        result[body] = painted
+
+        return result
+
+
+def prepare_body_maps(runtime: InstantHMRRuntime, maps: BodyMapBundle) -> BodyMapProjection:
+    """
+    Align garment templates to neutral reference views for per-pixel painting.
 
     Parameters
     ----------
     runtime : InstantHMRRuntime
-        Loaded runtime supplying the MHR rig and mesh topology.
+        Loaded runtime supplying the neutral rig and mesh topology.
     maps : BodyMapBundle
-        Resolved template images and their projection and color settings.
-    body_color : tuple[int, int, int]
-        Base RGB color for uncovered triangles, with components in [0, 255].
+        Template paths and projection settings in paint order.
 
     Returns
     -------
-    numpy.ndarray
-        RGB colors of shape ``(T, 3)`` and dtype ``uint8``, in the same
-        triangle order as ``runtime.faces``.
+    BodyMapProjection
+        Binary masks and neutral projections for point sampling at render time.
 
     Raises
     ------
     ValueError
-        If a template cannot be loaded or aligned. The error includes
-        its slot ID, file path, and projection mode.
+        If a template cannot be loaded or aligned.
     """
     vertices, joints = _neutral_geometry(runtime)
-    shoulders = _shoulder_triangles(runtime)
-    colors = np.full((len(runtime.faces), 3), body_color, dtype=np.uint8)
-    views: dict[str, ReferenceView] = {}
-    hidden_layers: dict[tuple[int, tuple[int, int, int]], dict[str, np.ndarray]] = {}
+    views = {}
+    layers = []
 
     for spec, path in maps.layers:
         try:
-            silhouette, coverage, centers = _map_masks(
-                np.asarray(load_init_image(path))
-            )
+            rgb = np.asarray(load_init_image(path))
             sides = ('front', 'back') if spec.side == 'both' else (spec.side,)
-            hidden = hidden_layers.setdefault((spec.depth, spec.color), {})
+            masks = {}
 
             for side in sides:
                 if side not in views:
-                    views[side] = _reference_view(
-                        vertices,
-                        joints,
-                        runtime.faces,
-                        shoulders,
-                        side,
-                    )
+                    views[side] = _reference_view(vertices, joints, runtime.faces, side)
 
-                if spec.side == 'both' and side == 'back':
-                    # The rear camera reverses screen-left and screen-right.
-                    silhouette = silhouette[:, ::-1]
-                    coverage = coverage[:, ::-1]
-                    centers = centers.copy()
-                    centers[:, 0] = silhouette.shape[1] - 1 - centers[:, 0]
-
+                pixels = rgb[:, ::-1] if spec.side == 'both' and side == 'back' else rgb
+                silhouette, coverage, centers = _map_masks(pixels)
                 landmarks = _label_markers(silhouette, centers, side)
                 controls = _control_points(silhouette, landmarks, side)
-                view = views[side]
-                covered = _warp_coverage(view, silhouette, coverage, controls)
-                counts = np.bincount(view.triangle_ids[covered], minlength=len(colors))
-                colors[2 * counts > view.visible_counts] = spec.color
+                masks[side] = _warp_coverage(views[side], silhouette, coverage, controls)
 
-                # Extend a matching garment across gaps hidden in both views.
-                sampled = _hidden_coverage(view, covered)
-                hidden[side] = hidden[side] | sampled if side in hidden else sampled
-                if 'front' in hidden and 'back' in hidden:
-                    colors[hidden['front'] & hidden['back']] = spec.color
         except (OSError, ValueError) as exc:
-            raise ValueError(
-                f'{spec.input_id} ({path}, {spec.side}): {exc}'
-            ) from exc
+            raise ValueError(f'{spec.input_id} ({path}, {spec.side}): {exc}') from exc
 
-    return colors
+        layers.append((spec, masks))
+
+    return BodyMapProjection(runtime.faces, views, layers)

@@ -1,5 +1,7 @@
 """Rasterize a camera-space body mesh into an RGBA conditioning image."""
 
+from collections.abc import Callable
+
 import numpy as np
 from PIL import Image
 
@@ -125,8 +127,8 @@ def _vertex_shading(vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray:
     is proportional to its area. Sum the incident triangle normals at each
     vertex and normalize the result to obtain a smooth vertex normal. The
     diffuse contribution is the clamped dot product with a light above and to
-    the left of the camera. A vertex with a zero accumulated normal receives
-    only the ambient contribution.
+    the left of the camera. Half illumination preserves the base color.
+    A vertex with a zero accumulated normal receives the shadow multiplier.
 
     Parameters
     ----------
@@ -140,7 +142,7 @@ def _vertex_shading(vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray:
     Returns
     -------
     numpy.ndarray
-        Shading multipliers of shape ``(V,)`` in the range [0.36, 1.0].
+        Shading multipliers of shape ``(V,)`` in the range [0.8, 1.2].
         The renderer interpolates these values across each visible triangle
         before multiplying the base RGB color.
     """
@@ -157,11 +159,11 @@ def _vertex_shading(vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(normals, axis=1, keepdims=True)
     normals /= np.maximum(norms, 1e-12)
 
-    # A broad key light above and to the left of the camera plus ambient light.
+    # Place the base color at the midpoint between shadows and highlights.
     light = np.array((-0.35, -0.45, -0.82), dtype=np.float32)
     diffuse = np.clip(normals @ light, 0, 1)
 
-    return 0.36 + 0.64 * diffuse
+    return 1.0 + 0.4 * (diffuse - 0.5)
 
 
 def _rasterize_triangles(
@@ -257,6 +259,7 @@ def orthographic_triangle_ids(
     *,
     width: int,
     height: int,
+    depth_buffer: np.ndarray | None = None,
 ) -> np.ndarray:
     """
     Rasterize an orthographic projection to a map of visible mesh triangles.
@@ -277,6 +280,9 @@ def orthographic_triangle_ids(
         Zero-based vertex indices of shape ``(T, 3)``.
     width, height : int
         Output canvas dimensions in pixels.
+    depth_buffer : numpy.ndarray or None, optional
+        Writable float buffer of shape ``(height, width)``. When supplied,
+        receives visible depths and negative infinity outside the mesh.
 
     Returns
     -------
@@ -285,11 +291,14 @@ def orthographic_triangle_ids(
         contains the row index of the nearest triangle in ``triangles``.
         Background pixels contain ``-1``.
     """
-    z_buffer = np.full((height, width), -np.inf, dtype=np.float32)
+    if depth_buffer is None:
+        depth_buffer = np.empty((height, width), dtype=np.float32)
+
+    depth_buffer.fill(-np.inf)
     visible_triangle_ids = np.full((height, width), -1, dtype=np.int32)
 
     for triangle_id, _, region, nearer, _, _ in _rasterize_triangles(
-        projected, depth, triangles, np.arange(len(triangles)), z_buffer,
+        projected, depth, triangles, np.arange(len(triangles)), depth_buffer,
     ):
         visible_triangle_ids[region][nearer] = triangle_id
 
@@ -307,6 +316,7 @@ def render_body(
     background_color: tuple[int, int, int] | None,
     padding: tuple[int, int, int, int] = (0, 0, 0, 0),
     triangle_colors: np.ndarray | None = None,
+    sample_colors: Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray] | None = None,
 ) -> Image.Image:
     """
     Project and shade a mesh with a perspective camera.
@@ -339,6 +349,10 @@ def render_body(
         ``triangles``. Components are in [0, 255]. Each visible pixel uses the
         color of its nearest triangle, multiplied by the interpolated
         lighting. Defaults to ``None``.
+    sample_colors : callable or None, optional
+        Receives the visible triangle indices, perspective-correct
+        barycentric weights, and base RGB colors in pixel order. Returns
+        the base color to shade for each visible pixel.
 
     Returns
     -------
@@ -361,8 +375,14 @@ def render_body(
 
     z_buffer = np.zeros((height, width), dtype=np.float32)
     illumination = np.zeros_like(z_buffer)
-    visible_triangle_ids = np.zeros(
-        (height, width), dtype=np.int32) if triangle_colors is not None else None
+    visible_triangle_ids = None
+    barycentric = None
+
+    if triangle_colors is not None or sample_colors is not None:
+        visible_triangle_ids = np.zeros((height, width), dtype=np.int32)
+
+    if sample_colors is not None:
+        barycentric = np.zeros((height, width, 3), dtype=np.float32)
 
     for triangle_id, indices, region, nearer, (a, b, c), depth in _rasterize_triangles(
         projected, inverse_z, triangles, triangle_ids_in_front, z_buffer, left=left, top=top,
@@ -380,6 +400,10 @@ def render_body(
         if visible_triangle_ids is not None:
             visible_triangle_ids[region][nearer] = triangle_id
 
+        if barycentric is not None:
+            weights = np.column_stack((a[nearer] * za, b[nearer] * zb, c[nearer] * zc))
+            barycentric[region][nearer] = weights / depth[nearer, None]
+
     visible = z_buffer > 0
 
     if not visible.any():
@@ -394,15 +418,23 @@ def render_body(
 
     colors = np.asarray(body_color)
 
-    if visible_triangle_ids is not None:
+    if triangle_colors is not None:
         colors = triangle_colors[visible_triangle_ids[visible]].astype(
             colors.dtype,
             copy=False
         )
 
-    rgba[visible, :3] = np.rint(
-        illumination[visible, None] * colors
-    ).clip(0, 255).astype(np.uint8)
+    if sample_colors is not None:
+        colors = sample_colors(
+            visible_triangle_ids[visible],
+            barycentric[visible],
+            np.broadcast_to(colors, (np.count_nonzero(visible), 3)),
+        )
+
+    # Use one gain for all channels, including near-white highlights.
+    highlight_limit = 255 / np.maximum(colors.max(axis=-1), 1)
+    gain = np.minimum(illumination[visible], highlight_limit)
+    rgba[visible, :3] = np.rint(gain[:, None] * colors).clip(0, 255).astype(np.uint8)
     rgba[visible, 3] = 255
 
     return Image.fromarray(rgba)

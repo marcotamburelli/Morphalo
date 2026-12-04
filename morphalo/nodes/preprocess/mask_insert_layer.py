@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from morphalo.core.paths import make_node_output_path
 from morphalo.dag import AttachmentSink, NodeRef
@@ -1254,8 +1254,8 @@ def _make_debug_image(
     Returns
     -------
     PIL.Image.Image
-        RGB debug image showing the mask, fitted rectangle, and optional content
-        box.
+        RGB debug image showing the geometry in input coordinates with a color
+        legend below it.
     """
 
     def _draw_rect(
@@ -1286,27 +1286,28 @@ def _make_debug_image(
     if len(corners) != 4:
         raise ValueError('rect.corners must contain exactly 4 points.')
 
-    # Fitted rectangle.
+    white = (255, 255, 255)
+    blue = (0, 128, 255)
+    purple = (180, 80, 255)
+    red = (255, 0, 0)
+    mint = (0, 255, 128)
+    green = (0, 255, 0)
+    orange = (255, 128, 0)
+    cyan = (0, 255, 255)
+    legend = [(white, 'Input mask for fitting and optional alpha clipping')]
+
     if outer_rect is not None:
-        _draw_rect(
-            outer_rect,
-            color=(180, 80, 255),
-            width=2,
-        )
+        _draw_rect(outer_rect, color=purple, width=2)
 
     if inner_rect is not None:
-        _draw_rect(
-            inner_rect,
-            color=(0, 128, 255),
-            width=2,
-        )
+        _draw_rect(inner_rect, color=blue, width=2)
+        legend.append((blue, 'Largest rectangle inside the mask (box_blend = 0)'))
+    if outer_rect is not None:
+        legend.append((purple, 'Bounding box around the mask (box_blend = 1)'))
 
     # Final fitted / blended rectangle.
-    _draw_rect(
-        rect,
-        color=(255, 0, 0),
-        width=3,
-    )
+    _draw_rect(rect, color=red, width=3)
+    legend.append((red, 'Rectangle after box_blend, used to calculate the insets'))
 
     # Rectangle center.
     r = 4
@@ -1314,19 +1315,19 @@ def _make_debug_image(
     cy = float(rect.cy)
     draw.ellipse(
         (cx - r, cy - r, cx + r, cy + r),
-        fill=(0, 255, 0),
+        fill=green,
         outline=(0, 0, 0),
     )
 
     # Local axes, useful to see rectangle orientation.
     draw.line(
         [corners[0], corners[1]],
-        fill=(255, 128, 0),
+        fill=orange,
         width=2,
     )
     draw.line(
         [corners[0], corners[3]],
-        fill=(0, 255, 255),
+        fill=cyan,
         width=2,
     )
 
@@ -1364,11 +1365,40 @@ def _make_debug_image(
 
         draw.line(
             content_corners + [content_corners[0]],
-            fill=(0, 255, 128),
+            fill=mint,
             width=2,
         )
+        legend.append((mint, 'Content area after insets, used to size and anchor the overlay'))
 
-    return img
+    legend.extend([
+        (green, 'Center of the red rectangle (dot)'),
+        (orange, 'Local horizontal axis (top edge)'),
+        (cyan, 'Local vertical axis (left edge)'),
+    ])
+
+    font_size = max(14, min(24, img.width // 64))
+    font = ImageFont.load_default(size=font_size)
+    padding = 12
+    row_height = font_size + 8
+    marker_size = font_size // 2
+    text_x = padding * 2 + font_size
+    text_width = max(draw.textlength(label, font=font) for _, label in legend)
+    debug_image = Image.new(
+        'RGB',
+        (
+            max(img.width, text_x + int(np.ceil(text_width)) + padding),
+            img.height + padding * 2 + row_height * len(legend),
+        ),
+        color=(26, 29, 34),
+    )
+    debug_image.paste(img, (0, 0))
+    draw = ImageDraw.Draw(debug_image)
+    for row, (color, label) in enumerate(legend):
+        y = img.height + padding + row * row_height + row_height // 2
+        draw.rectangle((padding, y - 2, padding + marker_size, y + 2), fill=color)
+        draw.text((text_x, y), label, font=font, fill=white, anchor='lm')
+
+    return debug_image
 
 
 def _resolve_overlay_path(
@@ -1913,9 +1943,8 @@ class MaskInsertLayer(NodeRef):
         beyond it. The output canvas uses the mask image dimensions.
 
     ``debug.save_debug`` : bool, default=False
-        If true, save a debug image showing the mask, final fitted rectangle,
-        diagnostic inner/outer rectangles, rectangle center, local axes, and optional
-        content box after applying content insets.
+        If true, save a debug image showing the mask, placement geometry, and a
+        color legend below the input image area.
 
     Outputs
     -------

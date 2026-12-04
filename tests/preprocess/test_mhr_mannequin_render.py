@@ -27,7 +27,9 @@ from morphalo.nodes.preprocess.utils.body_pose_debug import (
     draw_body_pose_overlay,
     save_pose_crop_debug,
 )
-from morphalo.nodes.preprocess.utils.body_render import fit_body_canvas, render_body
+from morphalo.nodes.preprocess.utils.body_render import (
+    _vertex_shading, fit_body_canvas, render_body,
+)
 from morphalo.nodes.preprocess.utils.body_shape import BodyAxes, adjust_body_volumes
 from third_party.instanthmr.parameters import BodyEstimate, BodyProportions, pack_body
 
@@ -721,15 +723,31 @@ def test_body_render_keeps_the_nearest_surface_and_transparent_background():
     near = np.array(((-2, -2, 2), (-2, 3, 2), (3, -2, 2)), dtype=np.float32)
     vertices = np.concatenate((near, near * 2))
     triangles = np.array(((0, 1, 2), (3, 5, 4)))
-    params = dict(width=20, height=20, focal=8, body_color=(200, 200, 200), background_color=None)
+    params = dict(width=20, height=20, focal=8, body_color=(245, 120, 160), background_color=None)
     output = np.array(render_body(vertices, triangles, **params))
     front_only = np.array(render_body(vertices, triangles[:1], **params))
     back_only = np.array(render_body(vertices, triangles[1:], **params))
     np.testing.assert_array_equal(output, front_only)
     np.testing.assert_array_equal(output, np.array(render_body(vertices, triangles[::-1], **params)))
-    assert output[10, 10, 0] > back_only[10, 10, 0]
+    np.testing.assert_array_equal(output[10, 10], (255, 125, 167, 255))
+    np.testing.assert_array_equal(back_only[10, 10], (196, 96, 128, 255))
     assert tuple(output[0, 0]) == (0, 0, 0, 0)
     assert output[10, 10, 3] == 255
+
+
+def test_body_render_preserves_base_color_at_half_illumination():
+    light = np.array((-0.35, -0.45, -0.82), dtype=np.float32)
+    direction = light / np.linalg.norm(light)
+    tangent = np.cross(direction, (1, 0, 0))
+    tangent /= np.linalg.norm(tangent)
+    cosine = 0.5 / np.linalg.norm(light)
+    normal = direction * cosine + tangent * np.sqrt(1 - cosine ** 2)
+    edge = np.cross(direction, tangent)
+    vertices = np.stack((np.zeros(3), edge, np.cross(normal, edge)))
+
+    gain = _vertex_shading(vertices, np.array(((0, 1, 2),)))
+
+    np.testing.assert_allclose(gain, 1.0, atol=1e-7)
 
 
 def test_body_canvas_expands_overflowing_edges_at_the_original_scale():
@@ -1119,10 +1137,11 @@ def test_body_geometry_map_averages_all_size_channels_and_keeps_target_pose(
                  'color': [255, 0, 0]},
             ]
 
-    triangle_colors = MagicMock(return_value=np.array(((255, 0, 0),), dtype=np.uint8))
-    monkeypatch.setattr(node_module, 'body_map_triangle_colors', triangle_colors)
+    sample_colors = MagicMock(side_effect=lambda ids, weights, colors: colors)
+    prepare_maps = MagicMock(return_value=SimpleNamespace(sample_colors=sample_colors))
+    monkeypatch.setattr(node_module, 'prepare_body_maps', prepare_maps)
     result = node.run(tmp_path, inputs)
-    assert triangle_colors.call_count == int(with_maps)
+    assert prepare_maps.call_count == sample_colors.call_count == int(with_maps)
     assert result['body_maps'] == expected_maps
     assert json.loads(Path(result['metadata']).read_text())['body_maps'] == expected_maps
     assert result['source_images'] == [str(first), str(second)]
