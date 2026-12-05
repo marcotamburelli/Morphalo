@@ -22,7 +22,9 @@ from morphalo.nodes.common.device import is_cuda_device
 from morphalo.nodes.common.io import load_init_image, write_json_sidecar
 from morphalo.nodes.img import resolve_long_side_size
 from morphalo.nodes.preprocess.utils.body_collision import refine_terminal_collisions
-from morphalo.nodes.preprocess.utils.body_map import prepare_body_maps
+from morphalo.nodes.preprocess.utils.body_map import (
+    REFERENCE_HEIGHT, prepare_body_maps, render_body_map_template, shaped_neutral_body,
+)
 from morphalo.nodes.preprocess.utils.body_pose_debug import (
     draw_body_pose_overlay,
     save_pose_crop_debug,
@@ -94,6 +96,7 @@ class Config:
     split_pose_detection: bool
     fit_head: bool
     save_debug: bool
+    generate_map: bool
 
 
 def _shape_value(
@@ -159,10 +162,25 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
     """
     model = spec.get('model', {})
     params = spec.get('params', {})
-    debug = spec.get('debug', {})
-
     if not isinstance(model, dict) or not isinstance(params, dict):
         raise ValueError(f"'{node_id}': model and params must be objects")
+
+    generate_map = params.get('generate_map', False)
+
+    if not isinstance(generate_map, bool):
+        raise ValueError(f"'{node_id}': params.generate_map must be a boolean")
+
+    if generate_map:
+        params = {
+            name: params[name]
+            for name in (
+                'gender', 'body_volume', 'neck_thickness', 'chest_volume',
+                'hip_volume', 'waist_size', 'long_side',
+            )
+            if name in params
+        }
+
+    debug = {} if generate_map else spec.get('debug', {})
 
     if not isinstance(debug, dict):
         raise ValueError(f"'{node_id}': debug must be an object")
@@ -174,7 +192,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
             f"'{node_id}': model.mhr_model_pt required (local TorchScript file path)"
         )
 
-    pose_task = model.get('pose_landmarker_task')
+    pose_task = None if generate_map else model.get('pose_landmarker_task')
 
     if pose_task is not None:
         if not isinstance(pose_task, (str, Path)) or not str(pose_task).strip():
@@ -328,6 +346,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
         split_pose_detection=split_pose_detection,
         fit_head=fit_head,
         save_debug=bool(debug.get('save_debug', False)),
+        generate_map=generate_map,
     )
 
 
@@ -424,6 +443,20 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
     binary coverage at each visible surface point, so garment edges can
     cross a triangle. Areas left unpainted by every map use ``body_color``.
 
+    Template generation
+    -------------------
+    Set ``params.generate_map=True`` to export a single frontal template.
+    The default image supplies the body proportions. The node applies
+    the configured shape controls, including neck thickness and local
+    volumes, and evaluates the body in the neutral open-arm pose. It
+    projects the silhouette and all 17 rig landmarks orthographically
+    into a PNG with a white body, black background, and pure green markers.
+    Use that PNG to draw garment coverage or align a wearable template.
+
+    This mode reads only the shape controls and ``long_side`` from the
+    render parameters. It ignores custom colors, canvas operations,
+    MediaPipe pose settings, and debug options.
+
     Wearable meshes
     ---------------
     Wire one mesh per slot through ``body.wearables.add(...)`` to render
@@ -450,6 +483,8 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
     3. Estimate the target pose, camera and proportions with InstantHMR.
        When reference images are wired, average their usable shape,
        skeletal length and width, and bone-scale coefficients.
+       Template mode uses the default proportions, exports the adjusted
+       neutral silhouette and landmark positions, and returns the PNG.
     4. If configured, fit body segment directions against MediaPipe in the
        image plane and in relative depth. Use the hip midpoint to align the
        pelvis in the target frame.
@@ -507,6 +542,12 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
                 TorchScript mesh decoding runs on CPU.
 
         ``params`` : dict, optional
+            ``generate_map`` : bool, optional
+                Export a neutral front template instead of rendering the
+                target pose. Defaults to ``False``. Accepts only the default
+                input. Reads the shape controls and the optional template
+                size ``long_side`` (1024 pixels when omitted). Colors, canvas
+                operations, pose refinement, and debug settings are ignored.
             ``split_pose_detection`` : bool, optional
                 With a MediaPipe pose task configured, redetect the upper
                 and lower body in overlapping crops before fitting. Use a
@@ -609,6 +650,8 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
     ------
     default : dict
         One target image path under ``image``, ``images``, or ``path``.
+        With ``generate_map=True``, this is the only input and supplies
+        the proportions for the neutral template.
     source : dict, optional
         One or more reference paths under ``image``, ``images``, or ``path``.
         Reference views should depict the same person. Unreadable images and
@@ -633,10 +676,17 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
     -------
     dict
         ``image`` : str
-            PNG path. The base canvas uses the EXIF-oriented target size
-            or the size requested by ``long_side``. Canvas operations
-            can expand or trim it around the combined body and wearable
-            geometry. Visible mesh pixels are opaque.
+            PNG path. For a posed render, the base canvas uses the
+            EXIF-oriented target size or the size requested by ``long_side``.
+            Canvas operations can expand or trim it around the combined
+            body and wearable geometry. In template mode this is a single
+            frontal RGB map framed around the neutral silhouette.
+        ``generate_map`` : bool, optional
+            True when the output is a neutral template.
+        ``landmarks`` : dict[str, list[int]], optional
+            The 17 named landmark centers in ``[x, y]`` pixel order.
+            Present in template mode. Canvas and pose diagnostics describe
+            posed renders.
         ``canvas_ops`` : list[str]
             Selected canvas operations in execution order.
         ``canvas_padding`` : dict[str, int]
@@ -771,6 +821,19 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
     .. code-block:: python
 
         hair_mesh >> body.wearables.add(key='hair', mode='hair')
+
+    Export a template using the proportions from the default image.
+
+    .. code-block:: python
+
+        template = MHRMannequinRender(
+            name='body_template',
+            spec={
+                'model': {'mhr_model_pt': '~/models/mhr/mhr_model.pt'},
+                'params': {'generate_map': True, 'neck_thickness': 0.9},
+            },
+        )
+        target >> template
     """
 
     spec: SpecInput = field(default_factory=dict)
@@ -819,6 +882,11 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
         input: dict | None = None,
     ) -> dict:
         cfg = _read_cfg(resolve_spec(self.spec), self.id)
+
+        if cfg.generate_map and (
+            set(input or {}) - {'default'} or self.maps.specs or self.wearables.specs
+        ):
+            raise ValueError(f"'{self.id}': generate_map accepts only the default image input")
 
         target_path = resolve_single_image_path(
             node_id=self.id,
@@ -919,6 +987,54 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
         proportions = BodyProportions.mean(views) \
             if views else target.proportions
 
+        mesh = partial(runtime.mesh, proportions=proportions)
+
+        local_targets = (cfg.chest_volume, cfg.hip_volume, cfg.waist_size)
+
+        if (
+            cfg.body_volume != 1.0
+            or cfg.neck_thickness != 1.0
+            or any(value is not None for value in local_targets)
+        ):
+            body_axes = rest_body_axes(
+                runtime.rig
+            ) if cfg.body_volume != 1.0 else None
+            neck_axis = rest_neck_axis(
+                runtime.rig
+            ) if cfg.neck_thickness != 1.0 else None
+            mesh = partial(
+                mesh,
+                rest_deformation=partial(
+                    adjust_body_volumes,
+                    chest_volume=cfg.chest_volume,
+                    hip_volume=cfg.hip_volume,
+                    waist_size=cfg.waist_size,
+                    body_volume=cfg.body_volume,
+                    body_axes=body_axes,
+                    neck_thickness=cfg.neck_thickness,
+                    neck_axis=neck_axis,
+                ),
+            )
+
+        if cfg.generate_map:
+            vertices, _, _, joints = shaped_neutral_body(runtime, target, proportions, mesh)
+            template, points = render_body_map_template(
+                vertices, runtime.faces, joints, long_side=cfg.long_side or REFERENCE_HEIGHT,
+            )
+            out_path = make_node_output_path(out_dir=output_dir, node_id=self.id, ext='png')
+            template.save(out_path)
+            output = {
+                'ok': True,
+                'node': self.op,
+                'id': self.id,
+                'image': str(out_path),
+                'generate_map': True,
+                'landmarks': points,
+            }
+            output['metadata'] = str(write_json_sidecar(out_path, output))
+
+            return output
+
         # Fit body joints using the final proportions so their lengths agree
         # with the rendered skeleton.
         height, width = target_rgb.shape[:2]
@@ -952,35 +1068,6 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
                     fit_head=cfg.fit_head,
                 )
 
-        mesh = partial(runtime.mesh, proportions=proportions)
-
-        local_targets = (cfg.chest_volume, cfg.hip_volume, cfg.waist_size)
-
-        if (
-            cfg.body_volume != 1.0
-            or cfg.neck_thickness != 1.0
-            or any(value is not None for value in local_targets)
-        ):
-            body_axes = rest_body_axes(
-                runtime.rig
-            ) if cfg.body_volume != 1.0 else None
-            neck_axis = rest_neck_axis(
-                runtime.rig
-            ) if cfg.neck_thickness != 1.0 else None
-            mesh = partial(
-                mesh,
-                rest_deformation=partial(
-                    adjust_body_volumes,
-                    chest_volume=cfg.chest_volume,
-                    hip_volume=cfg.hip_volume,
-                    waist_size=cfg.waist_size,
-                    body_volume=cfg.body_volume,
-                    body_axes=body_axes,
-                    neck_thickness=cfg.neck_thickness,
-                    neck_axis=neck_axis,
-                ),
-            )
-
         vertices = mesh(target)
 
         if pose_fit is not None and pose_fit['status'] == 'fitted':
@@ -1008,6 +1095,7 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
                     object_vertices, object_triangles, object_colors = load_wearable(path)
                     fitted, matched = fit_wearable(
                         object_vertices, anchors, neutral,
+                        triangles=object_triangles,
                         mode=slot.mode, clearance_cm=slot.clearance_cm,
                     )
                 except ValueError as exc:

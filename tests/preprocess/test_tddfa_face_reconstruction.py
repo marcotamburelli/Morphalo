@@ -620,6 +620,50 @@ def test_skin_chroma_uses_nose_when_forehead_is_covered_and_preserves_luminance(
     np.testing.assert_allclose(first[1:], chroma, atol=1.)
 
 
+def test_mixed_texture_preserves_detail_and_ignores_colors_outside_skin():
+    from morphalo.nodes.preprocess.utils.face_color import blend_albedo_chroma
+
+    y, x = np.mgrid[:80, :80]
+    sample_xy = np.stack((x, y), axis=-1).astype(np.float32)
+    landmarks = np.full((478, 3), (40., 40., 0.))
+    landmarks[[10, 234, 454, 152], :2] = [(40, 4), (4, 40), (75, 40), (40, 75)]
+    landmarks[[33, 160, 158, 133, 153, 144], :2] = [
+        (21, 33), (25, 30), (29, 30), (34, 33), (29, 36), (25, 36),
+    ]
+    pixel_lab = np.stack((55 + 3 * (y % 2), 3 + 5 * (x % 2), 8 + 0 * x), axis=-1).astype(np.float32)
+    albedo_lab = np.full_like(pixel_lab, [65, 16, 24])
+    image = cv2.cvtColor(pixel_lab, cv2.COLOR_Lab2RGB)
+    image = np.rint(image * 255).astype(np.uint8)
+    albedo = np.rint(cv2.cvtColor(albedo_lab, cv2.COLOR_Lab2RGB) * 255).astype(np.uint8)
+    support = np.ones(image.shape[:2], dtype=bool)
+    support[46:48, 40:48] = False
+    occlusion = np.zeros_like(y, dtype=np.float32)
+    occlusion[53:56, 48:51] = 0.3
+
+    def blend(rgb, strength):
+        return blend_albedo_chroma(
+            image, rgb, landmarks, sample_xy, support, strength, occlusion=occlusion,
+        )
+
+    np.testing.assert_array_equal(blend(albedo, 0), image)
+    full = blend(albedo, 1)
+    half = blend(albedo, 0.5)
+    untouched = ~support | (occlusion > 0) | ((x == 26) & (y == 33))
+    np.testing.assert_array_equal(full[untouched], image[untouched])
+    contaminated = albedo.copy()
+    contaminated[untouched] = [255, 0, 0]
+    np.testing.assert_array_equal(blend(contaminated, 1), full)
+
+    def sample_lab(rgb):
+        return cv2.cvtColor(rgb[47:49, 56:58].astype(np.float32) / 255, cv2.COLOR_RGB2Lab)
+
+    base_lab, full_lab, half_lab = map(sample_lab, (image, full, half))
+    np.testing.assert_allclose(full_lab[..., 0], base_lab[..., 0], atol=0.5)
+    np.testing.assert_allclose(np.diff(full_lab[..., 1], axis=1), np.diff(base_lab[..., 1], axis=1), atol=0.7)
+    assert np.min(full_lab[..., 2] - base_lab[..., 2]) > 12
+    np.testing.assert_allclose(half_lab[..., 1:], (base_lab[..., 1:] + full_lab[..., 1:]) / 2, atol=0.6)
+
+
 def test_mouth_cap_reprojects_only_visible_opening_pixels():
     from morphalo.nodes.preprocess.utils.tddfa_geometry import reproject_mouth_opening
 
@@ -768,7 +812,22 @@ def test_occlusion_loader_preserves_soft_values_when_resizing(tmp_path):
 
 
 
-@pytest.mark.parametrize('texture', ['rgb', 'source', '', None, []])
+@pytest.mark.parametrize(('texture', 'percent'), [
+    ('mixed', 50), ('mixed:0', 0), ('mixed:75', 75), ('mixed:100', 100),
+])
+def test_configuration_resolves_mixed_texture_strength(texture, percent):
+    cfg = _read_cfg({
+        'model': {'face_landmarker_task': 'unused.task'},
+        'params': {'texture': texture},
+    }, 'reconstruction')
+    assert cfg.texture == texture
+    assert cfg.mix_percent == percent
+
+
+@pytest.mark.parametrize('texture', [
+    'rgb', 'source', '', None, [], 'mixed:', 'mixed:-1', 'mixed:101',
+    'mixed:1.5', 'mixed:abc', 'mixed: 50', 'mixed:25:50',
+])
 def test_configuration_rejects_invalid_texture(texture):
     with pytest.raises(ValueError, match='texture'):
         _read_cfg({

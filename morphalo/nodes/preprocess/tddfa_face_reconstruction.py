@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,7 +19,9 @@ from morphalo.nodes.common.config_resolve import SpecInput, resolve_spec
 from morphalo.nodes.common.cuda_stat import cuda_mem_stats, cuda_prerun, cuda_sync
 from morphalo.nodes.common.device import is_cuda_device
 from morphalo.nodes.common.io import write_json_sidecar
-from morphalo.nodes.preprocess.utils.face_color import apply_skin_chroma, estimate_skin_chroma
+from morphalo.nodes.preprocess.utils.face_color import (
+    apply_skin_chroma, blend_albedo_chroma, estimate_skin_chroma,
+)
 from morphalo.nodes.preprocess.utils.face_compositing import (
     load_face_occlusion, read_occlusion_threshold,
 )
@@ -49,6 +52,7 @@ class Config:
     repo_id: str
     revision: str
     texture: str
+    mix_percent: int
     occlusion_threshold: float
     save_debug: bool
 
@@ -90,8 +94,18 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
         raise ValueError(f"'{node_id}': unsupported params: {names}")
 
     texture = params.get('texture', 'pixel')
+    mix_percent = 0
     if not isinstance(texture, str) or texture not in ('pixel', 'albedo'):
-        raise ValueError(f"'{node_id}': params.texture must be 'pixel' or 'albedo'")
+        mixed = (
+            re.fullmatch(r'mixed(?::([0-9]{1,3}))?', texture)
+            if isinstance(texture, str) else None
+        )
+        mix_percent = int(mixed[1] or '50') if mixed else 0
+        if mixed is None or mix_percent > 100:
+            raise ValueError(
+                f"'{node_id}': params.texture must be 'pixel', 'albedo', 'mixed', "
+                "or 'mixed:<percent>' with an integer from 0 to 100"
+            )
 
     occlusion_threshold = read_occlusion_threshold(params, node_id)
 
@@ -108,6 +122,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
         repo_id=str(model.get('id', ASSET_REPOSITORY)),
         revision=str(model.get('revision', 'main')),
         texture=texture,
+        mix_percent=mix_percent,
         occlusion_threshold=occlusion_threshold,
         save_debug=bool(debug.get('save_debug', False)),
     )
@@ -238,7 +253,8 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
     The 3DDFA-V3 alignment routine uses five points derived from MediaPipe
     landmarks. A ResNet-50 regresses the morphable-model parameters from the
     aligned 224-by-224 RGB crop. Appearance comes from reprojected target
-    pixels by default, or from target albedo rendered under target illumination.
+    pixels by default. The other modes use lit target albedo as the full
+    render or as a guide for the skin chroma of the reprojected pixels.
 
     The output is an RGB reconstruction composite. Subsequent nodes can use
     it directly or derive conditioning maps from it.
@@ -256,8 +272,8 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
        Apply a jaw-span prior if the reference fit succeeds. Match the
        projected forehead-to-chin length around the mean of the mixed eye
        corners when the length differs from the target by more than 5%.
-    5. Reproject visible target pixels or render target albedo under target
-       lighting, according to ``params.texture``. Apply source skin chroma
+    5. Build the appearance from reprojected pixels, lit albedo, or both,
+       according to ``params.texture``. Apply source skin chroma afterwards
        when a usable sample and visible skin correspondence are available.
        For an open mouth, try expression references in order of pose
        proximity to the target. Use target RGB when the expression comes
@@ -301,13 +317,23 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
             ``~/.cache/huggingface/hub``, as other Morphalo weights do.
 
         ``params`` : dict, optional
-            ``texture`` : {'pixel', 'albedo'}, optional
-                With ``'pixel'`` (default), reproject target RGB using corresponding
-                mesh triangles and camera depths. Where no visible correspondence
-                is available, use target RGB at that destination. With
-                ``'albedo'``, render the mixed mesh using target albedo and
-                illumination. Both modes support skin chroma transfer and
-                mouth-interior reprojection.
+            ``texture`` : str, optional
+                Select the appearance of the reconstructed face.
+
+                - ``'pixel'`` (default): reproject target RGB using corresponding
+                  mesh triangles and camera depths. Where no visible
+                  correspondence is available, use target RGB at that destination.
+                - ``'albedo'``: render the mixed mesh using target albedo and
+                  illumination.
+                - ``'mixed'``: add 50% of the locally smoothed Lab a/b difference
+                  between lit albedo and target pixels. The correction affects
+                  visible skin and retains pixel lightness.
+                - ``'mixed:<percent>'``: set the same correction to an integer
+                  percentage from 0 to 100. ``'mixed:0'`` uses the pixel path
+                  directly.
+
+                All modes support skin chroma transfer and mouth-interior
+                reprojection.
 
             ``occlusion_threshold`` : float, optional
                 Threshold in [0, 1] for blocking radial warp directions.
@@ -435,7 +461,7 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
     analyzed once among the sources and contributes at most once per selected
     channel. Color-only sources use landmarks and RGB samples. Debug mode
     also infers their coefficients and renders them for inspection.
-    Debug color renders show model-lit albedo in either texture mode.
+    Debug color renders show model-lit albedo in all texture modes.
 
     Composition requires the mask-union center inside both silhouettes,
     including the eroded new face. Each ray uses the furthest original-boundary
@@ -610,7 +636,8 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
         if cfg.save_debug:
             debug_dir.mkdir(parents=True, exist_ok=True)
 
-        use_pixels = cfg.texture == 'pixel'
+        use_pixels = cfg.texture != 'albedo'
+        render_mixed_color = not use_pixels or cfg.mix_percent > 0
         fit_jaw = 'jaw-span' in sources.channels
         transfer_color = 'color' in sources.channels
         target_fields = ('color', 'shape') if cfg.save_debug else ()
@@ -715,7 +742,7 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
 
         means, mixed = transfer_reconstruction_parameters(coefficients, target_coefficients)
 
-        mixed_fields = () if use_pixels else ('color',)
+        mixed_fields = ('color',) if render_mixed_color else ()
         if cfg.save_debug:
             mixed_fields = ('color', 'shape')
         mixed_decoded = runtime.decode(mixed, render_fields=mixed_fields)
@@ -752,7 +779,7 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
             target_alignment.crop_to_image,
         )
 
-        if cfg.save_debug or not use_pixels:
+        if cfg.save_debug or render_mixed_color:
             mixed_raster = render_reconstruction(
                 mixed_decoded, runtime.triangles, render_fields=mixed_fields,
             )
@@ -768,6 +795,12 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
 
         if use_pixels:
             inserted = reproject_face_texture(target_rgb, mixed_mask, sample_xy, visible)
+            if cfg.mix_percent > 0:
+                inserted['color'] = blend_albedo_chroma(
+                    inserted['color'], mixed_render['color'], target_landmarks,
+                    sample_xy, mixed_mask & mixed_render['mask'] & visible,
+                    cfg.mix_percent / 100, occlusion=occlusion,
+                )
         else:
             target_mask = target_render['mask']
             inserted = mixed_render

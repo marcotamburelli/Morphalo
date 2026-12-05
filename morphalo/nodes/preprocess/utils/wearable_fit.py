@@ -9,13 +9,11 @@ from scipy.spatial import ConvexHull
 from scipy.spatial.transform import Rotation
 import torch
 
-from morphalo.nodes.preprocess.utils.body_map import HEAD_POINTS, JOINTS
-from morphalo.nodes.preprocess.utils.body_pose_fit import HEAD_VERTICES
+from morphalo.nodes.preprocess.utils.body_map import (
+    CAMERA_AXES, HEAD_POINTS, body_skeleton_state, shaped_neutral_body,
+)
 from morphalo.nodes.preprocess.utils.body_render import orthographic_triangle_ids
-from third_party.instanthmr.parameters import pack_body
-
-
-CAMERA_AXES = np.array((0.01, -0.01, -0.01), dtype=np.float32)
+from morphalo.nodes.preprocess.utils.wearable_collision import clear_posed_limbs
 
 
 @dataclass
@@ -96,39 +94,19 @@ def prepare_wearable_body(
         Geometry, anatomical landmarks, and joint data in MHR coordinates,
         together with the target camera translation in metres.
     """
-    neutral = replace(
-        target,
-        pose=torch.zeros_like(target.pose),
-        camera_translation=torch.zeros_like(target.camera_translation),
+    neutral_vertices, rest, names, landmarks = shaped_neutral_body(
+        runtime, target, proportions, mesh,
     )
-    neutral_vertices = mesh(neutral) / CAMERA_AXES
+    landmarks.pop('c_neck')
     translation = target.camera_translation[0].numpy()
-
     character = runtime.rig.character_torch
-    names = list(runtime.rig.get_joint_names())
-
-    def state(estimate):
-        """Evaluate the MHR skeleton state for one estimate."""
-        params = pack_body(estimate.pose, proportions, runtime.tables)
-        params = torch.cat(
-            (params, torch.zeros_like(proportions.shape)),
-            dim=1,
-        )
-        joints = character.model_parameters_to_joint_parameters(params)
-
-        return character.joint_parameters_to_skeleton_state(joints)[0].numpy()
-
-    rest, posed = state(neutral), state(target)
+    posed = body_skeleton_state(runtime, target, proportions)
     relative = (
         Rotation.from_quat(posed[:, 3:7])
         * Rotation.from_quat(rest[:, 3:7]).inv()
     )
     rotations = relative.as_matrix(
     ) * (posed[:, 7] / rest[:, 7])[:, None, None]
-
-    wanted = [f'{side}_{joint}' for side in ('l', 'r') for joint in JOINTS]
-    landmarks = {name: rest[names.index(name), :3] for name in wanted}
-    landmarks.update(zip(HEAD_POINTS, neutral_vertices[HEAD_VERTICES]))
 
     skin = character.linear_blend_skinning
     weights = np.zeros((len(neutral_vertices), len(names)), dtype=np.float32)
@@ -649,6 +627,7 @@ def fit_wearable(
     landmarks,
     body: WearableBody,
     *,
+    triangles,
     mode,
     clearance_cm,
 ):
@@ -658,7 +637,8 @@ def fit_wearable(
     Align all vertices using the named template landmarks. Body wearables
     follow the sampled front or rear body surface. Head wearables clear
     the neutral head hull and follow the head joint. Hair blends that
-    head transform into a torso attachment below the ears.
+    head transform into a torso attachment below the ears. A local
+    correction then moves flexible regions out of the posed limbs.
 
     Parameters
     ----------
@@ -670,6 +650,8 @@ def fit_wearable(
         registered ``xy`` coordinates from the TwoViewMesh output.
     body : WearableBody
         Body geometry and joint transforms for this render.
+    triangles : numpy.ndarray
+        Wearable triangle indices for propagating local contact corrections.
     mode : {'body', 'head', 'hair'}
         Attachment and pose transfer strategy.
     clearance_cm : float
@@ -794,6 +776,14 @@ def fit_wearable(
                     vertices=attached,
                     sides=side[moving],
                     amount=blend[moving],
+                    clearance=clearance_cm,
+                )
+                posed = clear_posed_limbs(
+                    body=body,
+                    vertices=posed,
+                    triangles=triangles,
+                    sides=side,
+                    mobility=blend,
                     clearance=clearance_cm,
                 )
 

@@ -1,4 +1,5 @@
 from .color_tint import ColorTint
+from .combine_masks import CombineMasks
 from .face_swap import FaceSwap
 from .flip_image import FlipImage
 from .image_stack import ImageStack
@@ -9,6 +10,7 @@ from .transpose_image import TransposeImage
 
 __all__ = [
     'ColorTint',
+    'CombineMasks',
     'FaceSwap',
     'FlipImage',
     'ImageStack',

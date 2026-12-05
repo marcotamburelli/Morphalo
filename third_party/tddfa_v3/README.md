@@ -55,7 +55,11 @@ Target coefficients provide the starting identity, expression, pose, and
 placement. Parameter `texture` defaults to `pixel`,
 which reprojects target RGB through corresponding triangles with a depth test
 on both meshes. Use `albedo` to render the target's inferred surface color
-under its inferred illumination.
+under its inferred illumination. Use `mixed` to apply half of the locally
+smoothed Lab chroma difference from lit albedo to visible reprojected skin.
+`mixed:<percent>` accepts an integer from 0 to 100. The reprojected pixels
+supply lightness and fine texture, and eyes, eyebrows, lips, and protected
+regions stay outside the correction.
 
 Source slots declare transfer channels through the DAG wiring:
 

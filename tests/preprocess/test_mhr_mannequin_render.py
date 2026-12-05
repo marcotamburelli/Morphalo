@@ -10,7 +10,7 @@ import torch
 
 from morphalo.dag import DAG
 from morphalo.nodes.preprocess import mhr_mannequin_render as node_module
-from morphalo.nodes.preprocess.utils import body_collision
+from morphalo.nodes.preprocess.utils import body_collision, body_map
 from morphalo.nodes.preprocess.utils import body_pose_fit
 from morphalo.nodes.preprocess.utils.body_pose_fit import (
     BODY_JOINTS,
@@ -45,6 +45,92 @@ FIT_PARAMETER_NAMES = [None] * 3 + [
     'l_ball_bend',
     'r_ball_bend',
 ]
+
+
+@pytest.mark.parametrize('attachment', ['source', 'body_map:shirt', 'wearable:hair'])
+def test_generate_map_rejects_auxiliary_inputs(tmp_path, attachment):
+    with DAG('reject_template_attachment', out_dir=tmp_path):
+        body = node_module.MHRMannequinRender(name='body', spec={
+            'model': {'mhr_model_pt': tmp_path / 'rig.pt'},
+            'params': {'generate_map': True},
+        })
+
+    with pytest.raises(ValueError, match='generate_map accepts only the default image'):
+        body.run(tmp_path, {'default': {}, attachment: {}})
+
+
+def test_generate_map_exports_shaped_neutral_template_with_readable_landmarks(tmp_path, monkeypatch):
+    shape = BodyProportions(torch.zeros((1, 45)), torch.zeros((1, 6)), torch.zeros((1, 28)))
+    estimate = BodyEstimate(torch.ones((1, 130)), shape, torch.ones((1, 3)), 10)
+    names = [f'{side}_{joint}' for side in ('l', 'r') for joint in body_map.JOINTS]
+    names.append('c_neck')
+    joints = np.array([
+        (.7, 4.8, 0), (1.2, 4.2, 0), (1.7, 3.6, 0),
+        (.3, 3.8, 0), (.6, 1.8, 0), (.9, .4, 0),
+        (-.7, 4.8, 0), (-1.2, 4.2, 0), (-1.7, 3.6, 0),
+        (-.3, 3.8, 0), (-.6, 1.8, 0), (-.9, .4, 0),
+        (0, 5, 0),
+    ])
+    verts = np.array([
+        (-2, 0, 0), (2, 0, 0), (2, 6, 0), (-2, 6, 0),
+        (0, 5.5, 0), (.2, 5.8, 0), (-.2, 5.8, 0), (.4, 5.6, 0), (-.4, 5.6, 0),
+    ])
+    monkeypatch.setattr(body_map, 'HEAD_VERTICES', list(range(4, 9)))
+    monkeypatch.setattr(node_module, 'rest_neck_axis', lambda rig: None)
+
+    def mesh(neutral, *, proportions, rest_deformation):
+        assert proportions is shape
+        torch.testing.assert_close(neutral.pose, torch.zeros_like(estimate.pose))
+        torch.testing.assert_close(neutral.camera_translation, torch.zeros((1, 3)))
+        assert rest_deformation.keywords['neck_thickness'] == 0.9
+        assert rest_deformation.keywords['hip_volume'] == 0.5
+
+        return verts * body_map.CAMERA_AXES
+
+    character = SimpleNamespace(
+        model_parameters_to_joint_parameters=lambda params: params,
+        joint_parameters_to_skeleton_state=lambda _: torch.tensor(joints[None]),
+    )
+    runtime = SimpleNamespace(
+        estimate=lambda *_: estimate,
+        mesh=mesh,
+        faces=np.array(((0, 1, 2), (0, 2, 3))),
+        rig=SimpleNamespace(character_torch=character, get_joint_names=lambda: names),
+        tables={'scale_mean': torch.zeros(68), 'scale_comps': torch.zeros((28, 68))},
+    )
+    monkeypatch.setattr(node_module, 'get_instanthmr_model', lambda **_: runtime)
+    monkeypatch.setattr(node_module, 'get_yolo', lambda **_: None)
+    monkeypatch.setattr(node_module, '_person_bbox', lambda *_: (0, 0, 20, 20))
+    path = tmp_path / 'input.png'
+    Image.new('RGB', (20, 20)).save(path)
+
+    with DAG('generate_body_template', out_dir=tmp_path):
+        body = node_module.MHRMannequinRender(name='body', spec={
+            'model': {'mhr_model_pt': path, 'pose_landmarker_task': False},
+            'params': {
+                'generate_map': True, 'long_side': 512,
+                'neck_thickness': 0.9, 'hip_volume': 0.5,
+                'body_color': 'invalid', 'background_color': 'invalid',
+                'canvas_ops': 'invalid', 'fit_head': 'invalid',
+                'split_pose_detection': 'invalid',
+            },
+            'debug': 'ignored in template mode',
+        })
+
+    result = body.run(tmp_path, {'default': {'image': path}})
+    with Image.open(result['image']) as image:
+        assert image.mode == 'RGB'
+        assert max(image.size) == 512
+        rgb = np.asarray(image)
+        assert {tuple(color) for color in np.unique(rgb.reshape(-1, 3), axis=0)} == {
+            (0, 0, 0), (255, 255, 255), (0, 255, 0),
+        }
+        silhouette, coverage, centers = body_map._map_masks(rgb)
+
+    assert result['generate_map'] is True
+    assert not coverage.any()
+    parsed = body_map._label_markers(silhouette, centers, 'front')
+    assert {name: xy.astype(int).tolist() for name, xy in parsed.items()} == result['landmarks']
 
 
 def test_body_pose_fit_preserves_the_clavicle_angles():

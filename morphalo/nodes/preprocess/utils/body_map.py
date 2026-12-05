@@ -1,9 +1,10 @@
 """Transfer anatomical coverage maps onto the canonical MHR mesh."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
+from PIL import Image
 from scipy.interpolate import LinearNDInterpolator
 from scipy.ndimage import binary_fill_holes, distance_transform_edt
 from scipy.optimize import linear_sum_assignment
@@ -14,6 +15,7 @@ from morphalo.nodes.common.io import load_init_image
 from morphalo.nodes.preprocess.utils.body_pose_fit import HEAD_VERTICES
 from morphalo.nodes.preprocess.utils.body_render import orthographic_triangle_ids
 from morphalo.nodes.preprocess.wiring import BodyMapBundle, BodyMapSpec
+from third_party.instanthmr.parameters import pack_body
 from third_party.instanthmr.runtime import InstantHMRRuntime
 
 
@@ -24,6 +26,7 @@ LANDMARK_COUNT = 2 * len(JOINTS) + len(HEAD_POINTS)
 REFERENCE_HEIGHT = 1024
 CONTOUR_SAMPLES = 9
 HEAD_SUPERSAMPLING = 4
+CAMERA_AXES = np.array((0.01, -0.01, -0.01), dtype=np.float32)
 
 
 @dataclass(frozen=True)
@@ -534,6 +537,78 @@ def _control_points(
     return np.concatenate(points)
 
 
+def _rig_landmarks(names, joints, vertices):
+    """Read the body-map landmarks and neck joint from one MHR pose."""
+    wanted = [f'{side}_{joint}' for side in ('l', 'r') for joint in JOINTS]
+    wanted.append('c_neck')
+    landmarks = {name: joints[names.index(name), :3] for name in wanted}
+    landmarks.update(zip(HEAD_POINTS, vertices[HEAD_VERTICES]))
+
+    return landmarks
+
+
+@torch.inference_mode()
+def body_skeleton_state(runtime, estimate, proportions) -> np.ndarray:
+    """
+    Evaluate the MHR joint state for a pose and the selected proportions.
+
+    Parameters
+    ----------
+    runtime : InstantHMRRuntime
+        Runtime supplying the MHR rig and parameter tables.
+    estimate : BodyEstimate
+        Supplies the pose coefficients.
+    proportions : BodyProportions
+        Shape and size coefficients for the body.
+
+    Returns
+    -------
+    numpy.ndarray
+        MHR state in joint order with positions in centimetres, XYZW
+        quaternions, and joint scales.
+    """
+    character = runtime.rig.character_torch
+    params = pack_body(estimate.pose, proportions, runtime.tables)
+    params = torch.cat((params, torch.zeros_like(proportions.shape)), dim=1)
+    joints = character.model_parameters_to_joint_parameters(params)
+
+    return character.joint_parameters_to_skeleton_state(joints)[0].numpy()
+
+
+@torch.inference_mode()
+def shaped_neutral_body(runtime, target, proportions, mesh):
+    """
+    Evaluate the configured body in the neutral open-arm pose.
+
+    Parameters
+    ----------
+    runtime : InstantHMRRuntime
+        Runtime supplying the MHR rig and parameter tables.
+    target : BodyEstimate
+        Estimate used to construct the neutral pose and zero camera translation.
+    proportions : BodyProportions
+        Shape and size coefficients supplied to the rig.
+    mesh : callable
+        Mesh evaluator bound to the selected proportions and volume adjustments.
+
+    Returns
+    -------
+    tuple
+        Neutral mesh vertices in centimetres, MHR joint state, joint names
+        in rig order, and anatomical landmark positions keyed by name.
+    """
+    neutral = replace(
+        target,
+        pose=torch.zeros_like(target.pose),
+        camera_translation=torch.zeros_like(target.camera_translation),
+    )
+    vertices = mesh(neutral) / CAMERA_AXES
+    state = body_skeleton_state(runtime, neutral, proportions)
+    names = list(runtime.rig.get_joint_names())
+
+    return vertices, state, names, _rig_landmarks(names, state, vertices)
+
+
 @torch.inference_mode()
 def _neutral_geometry(
     runtime: InstantHMRRuntime,
@@ -561,17 +636,84 @@ def _neutral_geometry(
     )
     vertices, state = rig(shape, params, rest.new_zeros((1, 72)), False)
     names = list(rig.get_joint_names())
-    wanted = [
-        f'{side}_{joint}'
-        for side in ('l', 'r')
-        for joint in JOINTS
-    ] + ['c_neck']
-    joints = state[0, [names.index(name) for name in wanted], :3].numpy()
     vertices = vertices[0].numpy()
-    landmarks = dict(zip(wanted, joints))
-    landmarks.update(zip(HEAD_POINTS, vertices[HEAD_VERTICES]))
+    landmarks = _rig_landmarks(names, state[0].numpy(), vertices)
 
     return vertices, landmarks
+
+
+def render_body_map_template(
+    vertices: np.ndarray,
+    triangles: np.ndarray,
+    landmarks: dict[str, np.ndarray],
+    long_side: int = REFERENCE_HEIGHT,
+) -> tuple[Image.Image, dict[str, list[int]]]:
+    """
+    Render a front orthographic body map ready for manual annotation.
+
+    Parameters
+    ----------
+    vertices : numpy.ndarray
+        Neutral MHR mesh vertices of shape ``(V, 3)`` in centimetres.
+    triangles : numpy.ndarray
+        Body triangles of shape ``(T, 3)``.
+    landmarks : dict[str, numpy.ndarray]
+        Anatomical MHR positions in the same frame as the vertices.
+    long_side : int, optional
+        Longer dimension of the output PNG. Defaults to 1024 pixels.
+
+    Returns
+    -------
+    tuple[PIL.Image.Image, dict[str, list[int]]]
+        An RGB silhouette with exact white, black, and green pixels, and
+        its 17 named marker centers in (x, y) pixel order.
+
+    Raises
+    ------
+    ValueError
+        If the projected markers cannot be recognized by the body-map parser.
+    """
+    margin = max(1, round(long_side / 80))
+    radius = max(1, round(long_side / 320))
+
+    if long_side <= 2 * margin + 1:
+        raise ValueError('generate_map needs a larger long_side to place 17 landmarks')
+
+    axes = np.array((1, -1), dtype=np.float32)
+    xy = vertices[:, :2] * axes
+    origin = xy.min(axis=0)
+    extent = np.ptp(xy, axis=0)
+    scale = (long_side - 1 - 2 * margin) / extent.max()
+    width, height = np.minimum(
+        np.ceil(extent * scale).astype(int) + 2 * margin + 1, long_side,
+    )
+    projected = ((xy - origin) * scale + margin).astype(np.float32)
+    ids = orthographic_triangle_ids(
+        projected, vertices[:, 2], triangles, width=width, height=height,
+    )
+    rgb = np.zeros((height, width, 3), dtype=np.uint8)
+    rgb[ids >= 0] = 255
+
+    pixels = {}
+
+    for name, point in landmarks.items():
+        if name == 'c_neck':
+            continue
+
+        x, y = np.rint((point[:2] * axes - origin) * scale + margin).astype(int)
+        pixels[name] = [int(x), int(y)]
+        cv2.circle(rgb, (int(x), int(y)), radius, LANDMARK_COLOR, thickness=-1)
+
+    try:
+        silhouette, _, centers = _map_masks(rgb)
+        parsed = _label_markers(silhouette, centers, 'front')
+
+        if any(not np.array_equal(parsed[name], xy) for name, xy in pixels.items()):
+            raise ValueError('landmark names changed after rasterization')
+    except ValueError as exc:
+        raise ValueError(f'generated map landmarks are not readable: {exc}') from exc
+
+    return Image.fromarray(rgb), pixels
 
 
 def _head_projection(

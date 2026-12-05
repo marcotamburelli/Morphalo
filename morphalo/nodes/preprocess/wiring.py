@@ -554,8 +554,9 @@ class WearableRegistry:
               uses facial landmarks, including both ears.
             - ``'hair'`` fits the crown around the head and gradually
               transfers the lengths to the corresponding front or rear
-              torso surface. Fitting uses the available body and facial
-              landmarks and requires both ears.
+              torso surface. The flexible portion can move locally to
+              clear posed limbs. Fitting uses the available body and
+              facial landmarks and requires both ears.
         clearance_cm : float, optional
             Requested clearance from the fitted surface in centimetres.
             Must be finite and nonnegative. Defaults to 0.6 cm.

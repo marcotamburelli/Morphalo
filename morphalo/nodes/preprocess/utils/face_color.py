@@ -80,6 +80,99 @@ def estimate_skin_chroma(image: np.ndarray, landmarks: np.ndarray) -> np.ndarray
     return None if sample is None else sample[1:]
 
 
+def _skin_mask(
+    shape: tuple[int, int], xy: np.ndarray, occlusion: np.ndarray | None,
+) -> tuple[np.ndarray, int]:
+    """Return landmark-based skin coverage and its feature feather width."""
+    skin = _landmark_mask(shape, xy[:468])
+    features = np.zeros(shape, dtype=np.uint8)
+    for indices in _SKIN_EXCLUSIONS:
+        features |= _landmark_mask(shape, xy[list(indices)])
+
+    eye_span = np.linalg.norm(xy[33] - xy[263])
+    radius = max(1, round(eye_span * 0.025))
+    width = 2 * radius + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (width, width))
+    skin &= 1 - cv2.dilate(features, kernel)
+    if occlusion is not None:
+        skin[occlusion > 0] = 0
+    return skin, width
+
+
+def blend_albedo_chroma(
+    image: np.ndarray,
+    albedo: np.ndarray,
+    landmarks: np.ndarray,
+    sample_xy: np.ndarray,
+    support: np.ndarray,
+    strength: float,
+    *,
+    occlusion: np.ndarray | None = None,
+) -> np.ndarray:
+    """
+    Blend a smoothed albedo chroma correction into reprojected target RGB.
+
+    Parameters
+    ----------
+    image, albedo : numpy.ndarray
+        Reprojected RGB and lit albedo renders in the same frame.
+    landmarks : numpy.ndarray
+        MediaPipe landmarks in the original target frame.
+    sample_xy : numpy.ndarray
+        Inverse map from the reprojected face to the original target.
+    support : numpy.ndarray
+        Boolean coverage shared by both renders and valid for RGB sampling.
+    strength : float
+        Fraction of the smoothed Lab a/b difference to apply, in ``[0, 1]``.
+    occlusion : numpy.ndarray or None, optional
+        Target protection alpha. Positive values exclude skin samples.
+
+    Returns
+    -------
+    numpy.ndarray
+        RGB image with Lab lightness from ``image``. The correction is
+        restricted to visible skin and fades near the mask boundaries.
+    """
+    if strength == 0:
+        return image
+
+    skin, width = _skin_mask(image.shape[:2], landmarks[:, :2], occlusion)
+    visible = support & cv2.remap(skin, sample_xy, None, cv2.INTER_NEAREST).astype(bool)
+    if occlusion is not None:
+        visible &= occlusion == 0
+
+    ys, xs = np.nonzero(visible)
+    if not ys.size:
+        return image
+
+    region = (slice(ys.min(), ys.max() + 1), slice(xs.min(), xs.max() + 1))
+    visible = visible[region]
+    weights = visible.astype(np.float32)
+    rgb_lab = cv2.cvtColor(image[region].astype(np.float32) / 255, cv2.COLOR_RGB2Lab)
+    albedo_lab = cv2.cvtColor(albedo[region].astype(np.float32) / 255, cv2.COLOR_RGB2Lab)
+    difference = albedo_lab[..., 1:] - rgb_lab[..., 1:]
+    # Normalize by the blurred mask so feature, occlusion, and background
+    # pixels contribute neither colors nor weight to the local mean.
+    blurred = cv2.GaussianBlur(
+        difference * weights[..., None], (0, 0), width, borderType=cv2.BORDER_CONSTANT,
+    )
+    weight_sum = cv2.GaussianBlur(weights, (0, 0), width, borderType=cv2.BORDER_CONSTANT)
+    correction = blurred[visible] / weight_sum[visible, None]
+
+    # Pad the crop so that its outermost skin pixels also fade at the boundary.
+    distance = cv2.distanceTransform(
+        np.pad(visible.astype(np.uint8), 1), cv2.DIST_L2, 3,
+    )[1:-1, 1:-1]
+    alpha = strength * np.minimum(distance[visible] / width, 1)
+    lab_pixels = rgb_lab[visible]
+    lab_pixels[:, 1:] += correction * alpha[:, None]
+
+    result = image.copy()
+    rgb = cv2.cvtColor(lab_pixels[:, None], cv2.COLOR_Lab2RGB)[:, 0]
+    result[region][visible] = np.rint(rgb * 255).astype(np.uint8)
+    return result
+
+
 def apply_skin_chroma(
     image: np.ndarray,
     mask: np.ndarray,
@@ -103,18 +196,7 @@ def apply_skin_chroma(
 
     xy = landmarks[:, :2]
     shape = image.shape[:2]
-    skin = _landmark_mask(shape, xy[:468])
-    features = np.zeros(shape, dtype=np.uint8)
-    for indices in _SKIN_EXCLUSIONS:
-        features |= _landmark_mask(shape, xy[list(indices)])
-
-    eye_span = np.linalg.norm(xy[33] - xy[263])
-    radius = max(1, round(eye_span * 0.025))
-    width = 2 * radius + 1
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (width, width))
-    skin &= 1 - cv2.dilate(features, kernel)
-    if occlusion is not None:
-        skin[occlusion > 0] = 0
+    skin, width = _skin_mask(shape, xy, occlusion)
 
     forehead = _landmark_mask(shape, xy[list(_FOREHEAD)]) & skin
     nose = _landmark_mask(shape, xy[list(_NOSE_BRIDGE)]) & skin

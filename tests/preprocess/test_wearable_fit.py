@@ -7,6 +7,7 @@ from morphalo.dag import DAG
 from morphalo.dag.validation import validate_dag
 from morphalo.nodes.file_image import FileImage
 from morphalo.nodes.preprocess import MHRMannequinRender
+from morphalo.nodes.preprocess.utils.wearable_collision import clear_posed_limbs
 from morphalo.nodes.preprocess.utils.wearable_fit import (
     CAMERA_AXES, WearableBody, _blend_deformable_pose, _clear_posed_torso, fit_wearable,
 )
@@ -53,7 +54,8 @@ def test_body_wearable_follows_posed_surface_with_landmark_alignment():
     accessory = np.array([[0., 0., 0.1], [0.2, 0., 0.1], [0.2, 0.1, -0.1]])
 
     result, matched = fit_wearable(
-        accessory, {'front': anchors}, body, mode='body', clearance_cm=0.5,
+        accessory, {'front': anchors}, body,
+        triangles=np.array([[0, 1, 2]]), mode='body', clearance_cm=0.5,
     )
 
     expected_fit = np.array([[0., 0., 3.5], [2., 0., 3.5], [2., 1., -3.5]])
@@ -98,3 +100,27 @@ def test_hair_clearance_uses_posed_back_and_preserves_existing_relief():
     corrected = _clear_posed_torso(body, hair, np.array([-1, -1]), np.ones(2), 0.6)
 
     np.testing.assert_allclose((corrected @ rotation)[:, 2], [-2.6, -4])
+
+
+def test_limb_contact_moves_connected_flexible_vertices_but_preserves_occlusion():
+    # Two opposed faces of an arm in the torso frame, with outward winding.
+    limb = np.array([
+        [-1., -1, -1], [1., -1, -1], [1., 1, -1], [-1., 1, -1],
+        [-1., -1, 1], [1., -1, 1], [1., 1, 1], [-1., 1, 1],
+    ])
+    faces = np.array([[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7]])
+    body = WearableBody(
+        limb, limb, faces, {}, np.tile([0., 1.], (8, 1)),
+        np.tile(np.eye(3), (2, 1, 1)), np.zeros((2, 3)), np.zeros((2, 3)),
+        ['c_spine3', 'r_lowarm'], np.zeros(3),
+    )
+    vertices = np.array([
+        [.5, 0, 0], [1.1, 0, 0], [0, .6, 0],
+        [0, 0, 2], [.1, 0, 2], [0, .1, 2],
+    ])
+    mesh = np.array([[0, 1, 2], [3, 4, 5]])
+    mobility = np.array([1., 1, 0, 1, 1, 1])
+
+    corrected = clear_posed_limbs(body, vertices, mesh, -np.ones(6), mobility, 0.6)
+
+    np.testing.assert_allclose(corrected[:, 2], [-1.6, -1.15, 0, 2, 2, 2])
