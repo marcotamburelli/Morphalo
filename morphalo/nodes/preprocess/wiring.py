@@ -552,11 +552,11 @@ class WearableRegistry:
             - ``'head'`` fits the mesh around the head and moves it rigidly
               with the head joint. Use it for a hat or helmet. Fitting
               uses facial landmarks, including both ears.
-            - ``'hair'`` fits the crown around the head and gradually
-              transfers the lengths to the corresponding front or rear
-              torso surface. The flexible portion can move locally to
-              clear posed limbs. Fitting uses the available body and
-              facial landmarks and requires both ears.
+            - ``'hair'`` anchors the crown and joined seams to the head.
+              Free lengths fall along negative MHR Y. Contact moves entire
+              bands outward, independently at the front and back, and lower
+              bands inherit the displacement. Fitting uses the available
+              body and facial landmarks and requires both ears.
         clearance_cm : float, optional
             Requested clearance from the fitted surface in centimetres.
             Must be finite and nonnegative. Defaults to 0.6 cm.

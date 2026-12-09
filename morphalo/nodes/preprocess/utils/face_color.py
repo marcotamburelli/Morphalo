@@ -230,6 +230,30 @@ def apply_skin_chroma(
     }
 
 
+def mouth_cavity_color(pixels: np.ndarray) -> np.ndarray:
+    """
+    Estimate a dark backing color from the shadowed donor mouth pixels.
+
+    Parameters
+    ----------
+    pixels : numpy.ndarray
+        Nonempty array of fully visible or partially sampled mouth RGB
+        pixels, with shape ``(N, 3)`` and dtype uint8.
+
+    Returns
+    -------
+    numpy.ndarray
+        RGB triplet from the darkest tenth of the samples by lightness.
+        Attenuate the median color to keep the uncovered cavity in shadow,
+        including when the donor aperture shows mostly teeth.
+    """
+    lab = cv2.cvtColor(pixels[:, None].astype(np.float32) / 255, cv2.COLOR_RGB2Lab)
+    lightness = lab[:, 0, 0]
+    shadow = np.median(pixels[lightness <= np.percentile(lightness, 10)], axis=0)
+    attenuation = min(0.75, 96 / max(1, shadow.max()))
+    return np.rint(shadow * attenuation).astype(np.uint8)
+
+
 def match_mouth_highlights(
     pixels: np.ndarray,
     face: np.ndarray,

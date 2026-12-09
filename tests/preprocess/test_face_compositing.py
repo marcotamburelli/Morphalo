@@ -336,21 +336,28 @@ def test_reconstruction_fills_enclosed_opening_and_restores_protected_pixels():
     original[48:53, 46:55] = False
     hole = np.zeros_like(silhouette)
     hole[53:57, 44:56] = True
+    hole[39:42, 59:63] = True  # A separate opening does not receive mouth color.
     inserted = {'mask': silhouette & ~hole, 'color': np.full_like(target, 180)}
     protection = np.zeros_like(silhouette, dtype=np.float32)
     protection[54, 49] = 1.0
     # The patch straddles the opening, but the reconstructed lip stays on top.
     patch_color = np.full((4, 8, 3), [225, 180, 140], dtype=np.uint8)
-    patch = MouthPatch((slice(53, 57), slice(42, 50)), patch_color, np.ones((4, 8), bool))
+    patch_color[1:3, 2:4] = [64, 32, 24]
+    alpha = np.ones((4, 8), dtype=np.float32)
+    alpha[0, 7] = 0.5
+    patch = MouthPatch((slice(53, 57), slice(42, 50)), patch_color, alpha)
 
     result, _ = compose_reconstructed_face(
         target, original, inserted, mouth_patch=patch, occlusion_mask=protection,
     )
 
     expected = patch_color[:, 2:].copy()
+    cavity = np.array([48, 24, 18], dtype=np.uint8)
+    expected[0, 5] = np.rint(expected[0, 5] * 0.5 + cavity * 0.5).astype(np.uint8)
     expected[1, 5] = target[54, 49]
     np.testing.assert_array_equal(result[53:57, 44:50], expected)
-    assert np.all(result[55, 51] == 0)
+    np.testing.assert_array_equal(result[55, 51], cavity)
+    assert np.all(result[40, 60] == 0)
     np.testing.assert_array_equal(result[54, 49], target[54, 49])
     np.testing.assert_array_equal(result[53, 43], inserted['color'][53, 43])
     np.testing.assert_array_equal(result[25, 40], target[25, 40])
@@ -373,7 +380,7 @@ def test_mouth_patch_highlights_follow_local_face_luminance():
     color[:, :8] = [48, 22, 19]
     color[:, 8:16] = [215, 204, 190]
     color[:, 16:] = [250, 240, 221]
-    patch = MouthPatch(region, color, np.ones(color.shape[:2], dtype=bool))
+    patch = MouthPatch(region, color, np.ones(color.shape[:2], dtype=np.float32))
     target = np.full_like(face, 230)
 
     result, _ = compose_reconstructed_face(

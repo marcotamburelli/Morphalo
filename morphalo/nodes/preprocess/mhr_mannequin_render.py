@@ -469,10 +469,13 @@ class MHRMannequinRender(CudaPostRunMixin, NodeRef):
     proportions and volume adjustments. The slot's ``mode`` determines
     how the fitted mesh follows the target pose. ``'body'`` follows the
     body surface, ``'head'`` follows the head joint rigidly, and ``'hair'``
-    follows the head at the crown and gradually transfers the lengths
-    to the front or rear torso surface. Head and hair modes require
-    both ear landmarks. ``clearance_cm`` controls the requested gap
-    from the fitted surface. Wearables use the colors from their mesh.
+    anchors the crown to the head and lets the lengths hang along the
+    mesh's negative Y. Contact moves the full width of a band outward,
+    independently on the front and back. The lower bands start from the
+    accumulated displacement and hang along negative Y when they clear
+    the body. Head and hair modes require both ear landmarks.
+    ``clearance_cm`` controls the requested gap from the fitted surface.
+    Wearables use the colors from their mesh.
 
     Processing flow
     ---------------

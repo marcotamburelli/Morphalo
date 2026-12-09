@@ -845,7 +845,7 @@ class TDDFAFaceReconstruction(CudaPostRunMixin, NodeRef):
         )
         if mouth_patch is not None:
             composition['mouth_texture'] = {
-                'image': str(mouth_donor), 'pixels': int(mouth_patch.mask.sum()),
+                'image': str(mouth_donor), 'pixels': int(np.count_nonzero(mouth_patch.alpha)),
             }
         if transfer_color:
             composition['color'] = color_metadata

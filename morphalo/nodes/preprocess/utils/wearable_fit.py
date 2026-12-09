@@ -1,6 +1,6 @@
 """Fit wearable meshes in neutral MHR space and carry them into target poses."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import numpy as np
 from scipy.interpolate import RBFInterpolator
@@ -13,7 +13,7 @@ from morphalo.nodes.preprocess.utils.body_map import (
     CAMERA_AXES, HEAD_POINTS, body_skeleton_state, shaped_neutral_body,
 )
 from morphalo.nodes.preprocess.utils.body_render import orthographic_triangle_ids
-from morphalo.nodes.preprocess.utils.wearable_collision import clear_posed_limbs
+from morphalo.nodes.preprocess.utils.wearable_collision import drape_over_posed_body
 
 
 @dataclass
@@ -311,7 +311,7 @@ def _fit_xy(xy, source, target):
     return mapped, depth_scale
 
 
-def _surface_support(body: WearableBody, xy, sign, *, torso_only):
+def _surface_support(body: WearableBody, xy, sign):
     """
     Locate corresponding neutral and posed surface samples for wearable vertices.
 
@@ -328,9 +328,6 @@ def _surface_support(body: WearableBody, xy, sign, *, torso_only):
     sign : numpy.ndarray
         Side of the body to sample for each vertex. Use ``1`` for front
         and ``-1`` for back.
-    torso_only : bool
-        Restrict the projection to triangles with a vertex predominantly
-        influenced by the root, spine, neck, or clavicle joints.
 
     Returns
     -------
@@ -345,22 +342,6 @@ def _surface_support(body: WearableBody, xy, sign, *, torso_only):
         If the selected neutral geometry has no projectable surface.
     """
     faces = body.triangles
-
-    if torso_only:
-        names = (
-            'body_world',
-            'root',
-            'c_spine0',
-            'c_spine1',
-            'c_spine2',
-            'c_spine3',
-            'c_neck',
-            'l_clavicle',
-            'r_clavicle',
-        )
-        joints = [body.joint_names.index(name) for name in names]
-        torso_weight = body.skin_weights[:, joints].sum(axis=1)
-        faces = faces[(torso_weight[faces] > 0.5).any(axis=1)]
 
     low = body.vertices[:, :2].min(axis=0)
     pixels = (body.vertices[:, :2] - low) * 3 + 1
@@ -527,99 +508,18 @@ def _clear_head(points, hull, center, clearance):
     return result
 
 
-def _blend_deformable_pose(
-    *,
-    primary,
-    secondary,
-    secondary_weight,
-    lateral_offset,
-    primary_axis,
-    secondary_axis,
-):
-    """
-    Blend two posed vertex sets while preserving the lateral offset.
-
-    Averaging two differently rotated width axes shortens the result. Add
-    the lost lateral distance back along the blended axis for each vertex.
-
-    Parameters
-    ----------
-    primary, secondary : numpy.ndarray
-        Positions of shape ``(V, 3)`` after pose transfer from each region.
-    secondary_weight : numpy.ndarray
-        Per-vertex weight for the secondary region, in [0, 1], of shape
-        ``(V, 1)``. The primary region supplies the remaining weight.
-    lateral_offset : numpy.ndarray
-        Signed neutral distance from the fitting centerline per vertex.
-    primary_axis, secondary_axis : numpy.ndarray
-        Transformed lateral axes of shape ``(3,)`` and ``(V, 3)``,
-        respectively.
-
-    Returns
-    -------
-    numpy.ndarray
-        Blended vertices in posed MHR centimetres.
-    """
-    blended_axis = (
-        (1 - secondary_weight) * primary_axis
-        + secondary_weight * secondary_axis
+def _gravity_pose(neutral, rigid, pivot, rotation, mobility):
+    """Align the hanging shape with the head's heading and world negative Y."""
+    right = rotation[:, 0]
+    yaw = (
+        np.arctan2(-right[2], right[0])
+        if np.linalg.norm(right[[0, 2]]) > 1e-8
+        else np.arctan2(rotation[0, 2], rotation[2, 2])
     )
-    axis_length = np.linalg.norm(blended_axis, axis=1, keepdims=True)
-    expected_length = (
-        (1 - secondary_weight) * np.linalg.norm(primary_axis)
-        + secondary_weight * np.linalg.norm(secondary_axis, axis=1, keepdims=True)
-    )
-    lost_width = expected_length - axis_length
-    unit_axis = blended_axis / np.maximum(axis_length, 1e-8)
-    width_correction = unit_axis * lost_width * lateral_offset[:, None]
+    heading = Rotation.from_euler('y', yaw).as_matrix() * np.linalg.norm(right)
+    hanging = (neutral - pivot[0]) @ heading.T + pivot[1]
 
-    return primary + secondary_weight * (secondary - primary) + width_correction
-
-
-def _clear_posed_torso(body, vertices, sides, amount, clearance):
-    """
-    Restore clearance against the posed torso in its local front/back frame.
-
-    Move each vertex outward along the torso depth axis if it comes too
-    close to the visible surface on its side. Fade the correction outside
-    the torso silhouette and toward the rigid part of the crown.
-
-    Parameters
-    ----------
-    body : WearableBody
-        Posed body geometry and upper-spine transform.
-    vertices : numpy.ndarray
-        Posed hair vertices of shape ``(V, 3)`` in MHR centimetres.
-    sides : numpy.ndarray
-        Front (``1``) or rear (``-1``) surface assignment per vertex.
-    amount : numpy.ndarray
-        Torso blend weight per vertex.
-    clearance : float
-        Requested gap along the local depth axis, in centimetres.
-
-    Returns
-    -------
-    numpy.ndarray
-        Corrected vertices in posed MHR centimetres.
-    """
-    spine = body.joint_names.index('c_spine3')
-    axes = body.rotations[spine]
-    axes = axes / np.linalg.norm(axes[:, 0])
-    torso = replace(body, vertices=body.posed_vertices @ axes)
-    local = vertices @ axes
-    _, _, support, _ = _surface_support(
-        torso,
-        local[:, :2],
-        sides,
-        torso_only=True,
-    )
-
-    distance_xy = np.linalg.norm(local[:, :2] - support[:, :2], axis=1)
-    contact = np.clip(1 - distance_xy / 2, 0, 1)
-    gap = sides * (local[:, 2] - support[:, 2])
-    correction = np.maximum(clearance - gap, 0) * contact * amount
-
-    return vertices + (sides * correction)[:, None] * axes[:, 2]
+    return rigid + mobility[:, None] * (hanging - rigid)
 
 
 def fit_wearable(
@@ -636,9 +536,9 @@ def fit_wearable(
 
     Align all vertices using the named template landmarks. Body wearables
     follow the sampled front or rear body surface. Head wearables clear
-    the neutral head hull and follow the head joint. Hair blends that
-    head transform into a torso attachment below the ears. A local
-    correction then moves flexible regions out of the posed limbs.
+    the neutral head hull and follow the head joint. Hair keeps the crown
+    and joined seams attached to the head while the free lengths hang
+    along negative MHR Y and deflect where they contact the posed body.
 
     Parameters
     ----------
@@ -651,7 +551,7 @@ def fit_wearable(
     body : WearableBody
         Body geometry and joint transforms for this render.
     triangles : numpy.ndarray
-        Wearable triangle indices for propagating local contact corrections.
+        Wearable triangle indices for propagating drape offsets.
     mode : {'body', 'head', 'hair'}
         Attachment and pose transfer strategy.
     clearance_cm : float
@@ -689,7 +589,7 @@ def fit_wearable(
     side = np.where(vertices[:, 2] >= 0, 1, -1)
 
     if mode == 'body':
-        support = _surface_support(body, xy, side, torso_only=False)
+        support = _surface_support(body, xy, side)
         surface = support[2]
         depth = surface[:, 2] + side * (
             clearance_cm + scale * np.abs(vertices[:, 2])
@@ -732,60 +632,35 @@ def fit_wearable(
                 1,
             )
             blend = blend ** 2 * (3 - 2 * blend)
-            moving = blend > 0
+            # Seam triangles connect the front and rear sheets at the blue
+            # guides. Keep both sides of that attachment with the crown.
+            seam = side[triangles]
+            joined = (seam != seam[:, :1]).any(axis=1)
+            blend[triangles[joined]] = 0
 
-            if moving.any():
-                support = _surface_support(
-                    body,
-                    xy[moving],
-                    side[moving],
-                    torso_only=True,
-                )
-
-                # Remove the base separation of each reconstructed sheet
-                # while preserving its depth variation above that baseline.
-                profile = np.abs(vertices[moving, 2])
-                distance = np.full(len(profile), clearance_cm)
-
-                for direction in (1, -1):
-                    section = side[moving] == direction
-
-                    if section.any():
-                        baseline = np.percentile(profile[section], 20)
-                        distance[section] += (
-                            np.maximum(profile[section] - baseline, 0)
-                            * scale
-                        )
-
-                depth = support[2][:, 2] + side[moving] * distance
-                draped, transforms = _pose_on_surface(
-                    body,
-                    np.column_stack((xy[moving], depth)),
-                    support,
-                )
-                attached = _blend_deformable_pose(
-                    primary=posed[moving],
-                    secondary=draped,
-                    secondary_weight=blend[moving, None],
-                    lateral_offset=xy[moving, 0] - center[0],
-                    primary_axis=body.rotations[joint, :, 0],
-                    secondary_axis=transforms[:, :, 0],
-                )
-                posed[moving] = _clear_posed_torso(
-                    body=body,
-                    vertices=attached,
-                    sides=side[moving],
-                    amount=blend[moving],
-                    clearance=clearance_cm,
-                )
-                posed = clear_posed_limbs(
-                    body=body,
-                    vertices=posed,
-                    triangles=triangles,
-                    sides=side,
-                    mobility=blend,
-                    clearance=clearance_cm,
-                )
+            head_center = (
+                (center - body.neutral_joints[joint]) @ body.rotations[joint].T
+                + body.posed_joints[joint]
+            )
+            hanging = _gravity_pose(
+                neutral=fitted,
+                rigid=posed,
+                pivot=(center, head_center),
+                rotation=body.rotations[joint],
+                mobility=blend,
+            )
+            forward = body.rotations[body.joint_names.index('c_spine3'), [0, 2], 2]
+            forward /= max(np.linalg.norm(forward), 1e-8)
+            posed = drape_over_posed_body(
+                gravity=hanging,
+                neutral=fitted,
+                triangles=triangles,
+                mobility=blend,
+                body_vertices=body.posed_vertices,
+                body_triangles=body.triangles,
+                clearance=clearance_cm,
+                outward=side[:, None] * forward,
+            )
 
     camera_vertices = posed * CAMERA_AXES + body.translation
 

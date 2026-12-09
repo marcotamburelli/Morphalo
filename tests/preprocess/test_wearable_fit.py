@@ -7,9 +7,11 @@ from morphalo.dag import DAG
 from morphalo.dag.validation import validate_dag
 from morphalo.nodes.file_image import FileImage
 from morphalo.nodes.preprocess import MHRMannequinRender
-from morphalo.nodes.preprocess.utils.wearable_collision import clear_posed_limbs
+from morphalo.nodes.preprocess.utils.wearable_collision import (
+    _contact_grid, _triangle_samples, drape_over_posed_body,
+)
 from morphalo.nodes.preprocess.utils.wearable_fit import (
-    CAMERA_AXES, WearableBody, _blend_deformable_pose, _clear_posed_torso, fit_wearable,
+    CAMERA_AXES, WearableBody, _gravity_pose, fit_wearable,
 )
 from morphalo.nodes.preprocess.wiring import WearableBundle
 
@@ -64,63 +66,127 @@ def test_body_wearable_follows_posed_surface_with_landmark_alignment():
     assert matched == list(anchors)
 
 
-def test_deformable_transition_preserves_width_between_different_rotations():
-    primary = np.array([[-5., 0, 0], [5., 0, 0]])
-    rotation = Rotation.from_euler('y', 60, degrees=True).as_matrix()
-    secondary = primary @ rotation.T
-    fitted = _blend_deformable_pose(
-        primary=primary,
-        secondary=secondary,
-        secondary_weight=np.full((2, 1), 0.5),
-        lateral_offset=primary[:, 0],
-        primary_axis=np.eye(3)[:, 0],
-        secondary_axis=np.broadcast_to(rotation[:, 0], (2, 3)),
+def test_head_anchors_follow_the_pose_while_free_vertices_hang_along_mesh_y():
+    neutral = np.array([[0., 0, 0], [0, -5, 0]])
+    rotation = Rotation.from_euler('x', 55, degrees=True).as_matrix()
+    translation = np.array([3., 10, 4])
+    rigid = neutral @ rotation.T + translation
+
+    fitted = _gravity_pose(
+        neutral, rigid, (np.zeros(3), translation), rotation, np.array([0., 1.]),
     )
 
-    np.testing.assert_allclose(np.linalg.norm(fitted[1] - fitted[0]), 10)
+    np.testing.assert_allclose(fitted, [[3, 10, 4], [3, 5, 4]])
 
 
-def test_hair_clearance_uses_posed_back_and_preserves_existing_relief():
-    names = [
-        'body_world', 'root', 'c_spine0', 'c_spine1', 'c_spine2', 'c_spine3',
-        'c_neck', 'l_clavicle', 'r_clavicle',
-    ]
-    neutral = np.array([[-4., -4, 0], [4, -4, 0], [4, 4, 0], [-4, 4, 0]])
-    rotation = Rotation.from_euler('y', 55, degrees=True).as_matrix()
-    posed = (neutral - (0, 0, 2)) @ rotation.T
-    torso_weights = np.zeros((4, len(names)))
-    torso_weights[:, names.index('c_spine3')] = 1
-    body = WearableBody(
-        neutral, posed, np.array([[0, 1, 2], [0, 2, 3]]), {},
-        torso_weights, np.broadcast_to(rotation, (len(names), 3, 3)),
-        np.zeros((len(names), 3)), np.zeros((len(names), 3)), names, np.zeros(3),
-    )
-    hair = np.array([[0., 0, -1.5], [1., 0, -4]]) @ rotation.T
-
-    corrected = _clear_posed_torso(body, hair, np.array([-1, -1]), np.ones(2), 0.6)
-
-    np.testing.assert_allclose((corrected @ rotation)[:, 2], [-2.6, -4])
-
-
-def test_limb_contact_moves_connected_flexible_vertices_but_preserves_occlusion():
-    # Two opposed faces of an arm in the torso frame, with outward winding.
-    limb = np.array([
-        [-1., -1, -1], [1., -1, -1], [1., 1, -1], [-1., 1, -1],
-        [-1., -1, 1], [1., -1, 1], [1., 1, 1], [-1., 1, 1],
-    ])
-    faces = np.array([[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7]])
-    body = WearableBody(
-        limb, limb, faces, {}, np.tile([0., 1.], (8, 1)),
-        np.tile(np.eye(3), (2, 1, 1)), np.zeros((2, 3)), np.zeros((2, 3)),
-        ['c_spine3', 'r_lowarm'], np.zeros(3),
-    )
+def _box():
     vertices = np.array([
-        [.5, 0, 0], [1.1, 0, 0], [0, .6, 0],
-        [0, 0, 2], [.1, 0, 2], [0, .1, 2],
+        [-2., 0, -1], [2, 0, -1], [2, 2, -1], [-2, 2, -1],
+        [-2., 0, 1], [2, 0, 1], [2, 2, 1], [-2, 2, 1],
     ])
-    mesh = np.array([[0, 1, 2], [3, 4, 5]])
-    mobility = np.array([1., 1, 0, 1, 1, 1])
+    faces = np.array([
+        [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+        [0, 1, 5], [0, 5, 4], [3, 7, 6], [3, 6, 2],
+        [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+    ])
 
-    corrected = clear_posed_limbs(body, vertices, mesh, -np.ones(6), mobility, 0.6)
+    return vertices, faces
 
-    np.testing.assert_allclose(corrected[:, 2], [-1.6, -1.15, 0, 2, 2, 2])
+
+def test_drape_propagates_contact_downward_and_preserves_a_clear_sheet():
+    body, faces = _box()
+    hanging = np.array([
+        [-.2, 3, .5], [.2, 3, .5], [-.2, 1, .5], [.2, 1, .5],
+        [-.2, -1, .5], [.2, -1, .5],
+    ])
+    triangles = np.array([[0, 2, 1], [1, 2, 3], [2, 4, 3], [3, 4, 5]])
+    mobility = np.array([0., 0, 1, 1, 1, 1])
+
+    corrected = drape_over_posed_body(
+        hanging, hanging, triangles, mobility, body, faces, .3,
+    )
+
+    np.testing.assert_allclose(corrected[:2], hanging[:2])
+    assert (corrected[2:, 2] > 1).all()
+    grid = _contact_grid(body, faces, .3)
+    np.testing.assert_allclose(grid.outward_distances(corrected[2:], 1), 0)
+
+    clear = hanging + (0, 0, 4)
+    np.testing.assert_allclose(
+        drape_over_posed_body(clear, clear, triangles, mobility, body, faces, .3), clear,
+    )
+
+
+def test_drape_moves_whole_bands_and_accumulates_separate_front_and_rear_contacts():
+    box, faces = _box()
+    body = np.concatenate((
+        box * (.3, 1, .8) + (2.6, 4, -.8),
+        box * (.3, 1, .65) + (2.6, -2, -2.35),
+        box * (.3, 1, .8) + (-2.6, -10, .8),
+    ))
+    body_faces = np.concatenate([faces + i * len(box) for i in range(3)])
+    rows = np.array([12., 8., 5., 2., -1., -5., -9., -12., -15.])
+    widths = np.array([5., 4., 4.5, 5., 4., 3.5, 4.5, 3.5, 3.])
+    sheet = np.column_stack((
+        np.column_stack((-widths, widths)).ravel(), np.repeat(rows, 2), np.full(18, .5),
+    ))
+    hanging = np.concatenate((sheet, sheet * (1, 1, -1)))
+    strips = np.vstack([
+        np.array([[0, 2, 1], [1, 2, 3]]) + 2 * i for i in range(len(rows) - 1)
+    ])
+    # Join the sheets at the pinned crown only.
+    triangles = np.vstack((strips, strips + len(sheet), [[0, 1, 18], [1, 19, 18]]))
+    mobility = np.ones(len(hanging))
+    mobility[[0, 1, 18, 19]] = 0
+    side = np.sign(hanging[:, 2])
+    outward = np.column_stack((np.zeros(len(hanging)), side))
+
+    corrected = drape_over_posed_body(
+        hanging, hanging, triangles, mobility, body, body_faces, .2, outward=outward,
+    )
+
+    displacement = ((corrected[:, 2] - hanging[:, 2]) * side).reshape(2, len(rows), 2)
+    np.testing.assert_allclose(corrected[:, :2], hanging[:, :2])
+    np.testing.assert_allclose(displacement[:, :, 0], displacement[:, :, 1])
+    assert (np.diff(displacement[:, :, 0], axis=1) >= -1e-8).all()
+    front, back = displacement[:, :, 0]
+    np.testing.assert_allclose(front[:5], 0)
+    assert back[2] > 0
+    assert back[5] > back[2]
+    assert front[7] > 0
+    np.testing.assert_allclose(back[5:], back[5])
+    np.testing.assert_allclose(front[7:], front[7])
+    assert not _has_penetration(corrected, triangles, _contact_grid(body, body_faces, .2))
+
+
+def test_drape_clears_a_triangle_that_bridges_an_arm_between_the_usual_samples():
+    body, faces = _box()
+    body[:, 0] = body[:, 0] / 4 + 3
+    hanging = np.array([
+        [-5., .5, 0], [5., .5, 0], [-5., 1.5, 0],
+        [3., 1., 2.4], [3.1, 1., 2.4], [3., 1.1, 2.4],
+    ])
+    triangles = np.array([[0, 1, 2], [3, 4, 5]])
+    grid = _contact_grid(body, faces, .3)
+    corners = hanging[triangles[0]]
+    midpoints = (corners + corners[[1, 2, 0]]) / 2
+    coarse_samples = np.vstack((corners, midpoints, corners.mean(axis=0)))
+
+    assert not grid.contains(coarse_samples).any()
+    assert _has_penetration(hanging, triangles, grid)
+
+    corrected = drape_over_posed_body(
+        hanging, hanging, triangles, np.ones(len(hanging)), body, faces, .3,
+        outward=np.tile((0., 1.), (len(hanging), 1)),
+    )
+
+    assert not _has_penetration(corrected, triangles, grid)
+    np.testing.assert_allclose(corrected[:, 1], hanging[:, 1])
+    np.testing.assert_allclose(corrected[3:], hanging[3:])
+
+
+def _has_penetration(points, triangles, grid):
+    return any(
+        grid.contains(samples.reshape(-1, 3)).any()
+        for _, samples, _ in _triangle_samples(points[triangles])
+    )

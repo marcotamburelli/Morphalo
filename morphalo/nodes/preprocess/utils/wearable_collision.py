@@ -1,189 +1,265 @@
-"""Resolve local contacts between deformable wearables and posed limbs."""
+"""Settle flexible head-mounted wearables over a posed mannequin."""
+
+from dataclasses import dataclass
 
 import numpy as np
+from scipy.ndimage import distance_transform_edt
 from scipy.sparse import coo_matrix
-from scipy.sparse.csgraph import dijkstra
+from scipy.sparse.csgraph import connected_components
+
+from morphalo.nodes.rendering.rasterize import _triangle_pixels
 
 
-MAX_DISPLACEMENT_CM = 8.0
-CONTACT_EPSILON_CM = 0.05
-MAX_CONTACT_PASSES = 3
+CELL_CM = 0.6
+BAND_CM = CELL_CM / 2
+CONTACT_PASSES = 12
+MAX_BEND = 2.0
 
 
-def _limb_triangle_groups(triangles, skin_weights, joint_names):
-    """Select each arm and leg surface by its dominant skinning region."""
-    for side in ('l_', 'r_'):
-        for parts in (
-            ('uparm', 'lowarm', 'wrist', 'thumb', 'index', 'middle', 'ring', 'pinky'),
-            ('upleg', 'lowleg', 'foot', 'ball', 'talocrural', 'subtalar', 'transversetarsal'),
-        ):
-            joints = [
-                i for i, name in enumerate(joint_names)
-                if name.startswith(side) and name[2:].startswith(parts)
-            ]
+@dataclass(frozen=True)
+class BodyContactGrid:
+    """Voxelized body and its clearance volume in the panel's coordinate frame."""
 
-            if not joints:
-                continue
+    origin: np.ndarray
+    solid: np.ndarray
+    blocked: np.ndarray
 
-            limb = skin_weights[:, joints].sum(axis=1) > 0.5
-            faces = triangles[limb[triangles].any(axis=1)]
-
-            if faces.size:
-                yield faces
-
-
-def _limb_penetration(points, faces, sides, clearance):
-    """
-    Return outward displacements for points enclosed by a limb surface.
-
-    Points and faces use the same local MHR frame in centimetres. Rays
-    parallel to its Z axis must find an outward-facing boundary on each
-    side of the point. The exit follows the wearable's front or rear
-    attachment so ordinary occlusion leaves the point in place.
-    """
-    displacement = np.zeros(len(points))
-    lower = faces.min(axis=1)
-    upper = faces.max(axis=1)
-    candidates = np.flatnonzero(
-        ((points >= lower.min(axis=0)) & (points <= upper.max(axis=0))).all(axis=1)
-    )
-
-    for start in range(0, len(candidates), 128):
-        indices = candidates[start:start + 128]
-        samples = points[indices]
-        selected = (
-            (upper[:, :2] >= samples[:, :2].min(axis=0))
-            & (lower[:, :2] <= samples[:, :2].max(axis=0))
-        ).all(axis=1)
-        a, b, c = faces[selected].transpose(1, 0, 2)
-        ab, ac = b - a, c - a
-        area = ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]
-        valid = np.abs(area) > 1e-8
-        a, ab, ac, area = a[valid], ab[valid], ac[valid], area[valid]
-
-        if not len(area):
-            continue
-
-        dx = samples[:, None, 0] - a[:, 0]
-        dy = samples[:, None, 1] - a[:, 1]
-        u = (dx * ac[:, 1] - dy * ac[:, 0]) / area
-        v = (ab[:, 0] * dy - ab[:, 1] * dx) / area
-        hit = (u >= -1e-6) & (v >= -1e-6) & (u + v <= 1 + 1e-6)
-        delta = a[:, 2] + u * ab[:, 2] + v * ac[:, 2] - samples[:, 2:]
-        below = np.where(hit & (delta <= 0), delta, -np.inf)
-        above = np.where(hit & (delta > 0), delta, np.inf)
-        near = below.argmax(axis=1)
-        far = above.argmin(axis=1)
-        rows = np.arange(len(indices))
-        low, high = below[rows, near], above[rows, far]
-        enclosed = (
-            (area[near] < 0) & (area[far] > 0)
-            & np.isfinite(low) & np.isfinite(high)
-            & (np.minimum(-low, high) > CONTACT_EPSILON_CM)
+    def _cells(self, points):
+        x, y, z = np.rint((points - self.origin) / CELL_CM).astype(np.intp).T
+        height, width, depth = self.solid.shape
+        valid = (
+            (x >= 0) & (x < width) & (y >= 0) & (y < height)
+            & (z >= 0) & (z < depth)
         )
-        distance = np.where(sides[indices] > 0, high, -low) + clearance
-        displacement[indices[enclosed]] = distance[enclosed]
 
-    return displacement
+        return np.flatnonzero(valid), y[valid], x[valid], z[valid]
+
+    def contains(self, points: np.ndarray) -> np.ndarray:
+        """Check which samples lie inside the voxelized body."""
+        indices, y, x, z = self._cells(points)
+        hit = np.zeros(len(points), dtype=bool)
+        hit[indices] = self.solid[y, x, z]
+
+        return hit
+
+    def outward_distances(self, points, direction):
+        """Return the distance to the next free cell along the panel's outward axis."""
+        indices, y, x, z = self._cells(points)
+        active = np.flatnonzero(self.blocked[y, x, z])
+        distances = np.zeros(len(points))
+        depth = self.blocked.shape[2]
+
+        while active.size:
+            z[active] += direction
+            row = z[active]
+            inside = (row >= 0) & (row < depth)
+            blocked = np.zeros(len(active), dtype=bool)
+            blocked[inside] = self.blocked[y[active[inside]], x[active[inside]], row[inside]]
+            exited = active[~blocked]
+            samples = indices[exited]
+            boundary = self.origin[2] + (z[exited] - direction * .5) * CELL_CM
+            distances[samples] = (boundary - points[samples, 2]) * direction + 1e-6
+            active = active[blocked]
+
+        return distances
 
 
-def _spread_displacement(vertices, triangles, displacement, movable):
-    """Extend contact offsets along connected mesh edges with distance falloff."""
+def _contact_grid(vertices: np.ndarray, triangles: np.ndarray, clearance: float) -> BodyContactGrid:
+    """Rasterize closed body volumes and expand them by the requested clearance."""
+    # Offset the lattice so a mesh edge is unlikely to lie on a sampling ray.
+    margin = clearance + 2 * CELL_CM
+    origin = vertices.min(axis=0) - margin - CELL_CM * np.array((0.23, 0.37, 0.19))
+    grid = (vertices - origin) / CELL_CM
+    width, height, depth = np.ceil(grid.max(axis=0) + margin / CELL_CM).astype(int) + 1
+    crossings = np.zeros((height, width, depth), dtype=bool)
+
+    for indices, region, weights, inside in _triangle_pixels(
+        grid[:, :2], triangles, (height, width), area_epsilon=1e-8, edge_epsilon=0,
+    ):
+        y, x = np.nonzero(inside)
+        z = np.ceil(grid[indices, 2] @ weights[:, inside]).astype(np.intp)
+        np.logical_xor.at(crossings, (y + region[0].start, x + region[1].start, z), True)
+
+    # Parity preserves the free space between disconnected surfaces along a ray.
+    solid = np.logical_xor.accumulate(crossings, axis=2)
+    solid[solid[:, :, -1].copy()] = False
+    blocked = distance_transform_edt(~solid, sampling=CELL_CM) <= clearance + CELL_CM / 2
+
+    return BodyContactGrid(origin, solid, blocked)
+
+
+def _panels(triangles, movable, sides):
+    """Group free vertices through edges on the same anatomical side."""
     edges = np.concatenate((
-        triangles[:, [0, 1]],
-        triangles[:, [1, 2]],
-        triangles[:, [2, 0]],
+        triangles[:, [0, 1]], triangles[:, [1, 2]], triangles[:, [2, 0]],
     ))
-    edges = np.unique(np.sort(edges[movable[edges].all(axis=1)], axis=1), axis=0)
-    lengths = np.linalg.norm(vertices[edges[:, 0]] - vertices[edges[:, 1]], axis=1)
-    length = np.maximum(0.75 * lengths, 1e-6)
-    count = len(vertices)
-    seeds = np.flatnonzero(displacement > 0)
-    maximum = displacement.max()
-    source = np.full(len(seeds), count)
+    edges = edges[movable[edges].all(axis=1) & (sides[edges[:, 0]] == sides[edges[:, 1]])]
     graph = coo_matrix(
-        (
-            np.concatenate((length, length, maximum - displacement[seeds])),
-            (
-                np.concatenate((edges[:, 0], edges[:, 1], source)),
-                np.concatenate((edges[:, 1], edges[:, 0], seeds)),
-            ),
-        ),
-        shape=(count + 1, count + 1),
-    ).tocsr()
-    # Each source starts at its offset below the strongest contact. The
-    # shortest distance then gives the largest surviving displacement.
-    distance = dijkstra(graph, indices=count, limit=maximum)[:count]
+        (np.ones(len(edges), dtype=bool), tuple(edges.T)), shape=(len(movable), len(movable)),
+    )
+    _, labels = connected_components(graph, directed=False)
+    labels[~movable] = -1
 
-    return np.maximum(maximum - distance, 0)
+    return labels
 
 
-def clear_posed_limbs(body, vertices, triangles, sides, mobility, clearance):
+def _triangle_samples(corners):
+    """Yield triangle indices and barycentric samples at subvoxel spacing."""
+    span = np.linalg.norm(corners - corners[:, [1, 2, 0]], axis=2).max(axis=1)
+    subdivisions = np.maximum(2, np.ceil(span / (CELL_CM * .75)).astype(int))
+
+    for steps in np.unique(subdivisions):
+        selected = np.flatnonzero(subdivisions == steps)
+        i, j = np.tril_indices(steps + 1)
+        weights = np.column_stack((j, i - j, steps - i)) / steps
+        batch_size = max(1, 200_000 // len(weights))
+
+        for start in range(0, len(selected), batch_size):
+            batch = selected[start:start + batch_size]
+            points = np.einsum('st,ntc->nsc', weights, corners[batch])
+
+            yield batch, points, weights
+
+
+def _settle_panel(points, bands, triangles, grid, direction):
+    """Move whole bands outward, including when a triangle crosses between bands."""
+    movable = bands >= 0
+    count = bands.max() + 1
+    order = np.argsort(bands, kind='stable')
+    limits = np.searchsorted(bands[order], np.arange(count + 1))
+    offsets = np.zeros(count)
+    trial = points.copy()
+    offset = 0.
+
+    for band in range(count):
+        vertices = order[limits[band]:limits[band + 1]]
+        trial[vertices, 2] += direction * offset
+        extra = grid.outward_distances(trial[vertices], direction).max(initial=0.)
+
+        while extra > 0:
+            offset += extra
+            trial[vertices, 2] += direction * extra
+            extra = grid.outward_distances(trial[vertices], direction).max(initial=0.)
+
+        offsets[band] = offset
+
+    triangle_bands = bands[triangles]
+    free_corners = triangle_bands >= 0
+    first_band = np.where(free_corners, triangle_bands, count).min(axis=1)
+
+    for _ in range(CONTACT_PASSES):
+        # Extend a steep bend a short way upward. This only adds outward motion.
+        slope = MAX_BEND * BAND_CM * np.arange(count)
+        offsets = np.maximum.accumulate((offsets - slope)[::-1])[::-1] + slope
+        trial[movable, 2] = points[movable, 2] + direction * offsets[bands[movable]]
+        required = offsets.copy()
+
+        for batch, samples, weights in _triangle_samples(trial[triangles]):
+            free_weight = free_corners[batch] @ weights.T
+            # A sample mostly attached to the crown cannot clear by moving its free
+            # corner without excessively stretching the transition out of the anchor.
+            can_move = free_weight >= .5
+            distances = grid.outward_distances(samples[can_move], direction)
+            faces, _ = np.nonzero(can_move)
+            contact = distances > 0
+            start = first_band[batch[faces[contact]]]
+            extra = distances[contact] / free_weight[can_move][contact]
+            np.maximum.at(required, start, offsets[start] + extra)
+
+        if np.array_equal(required, offsets):
+            break
+
+        offsets = np.maximum.accumulate(required)
+
+    trial[movable, 2] = points[movable, 2] + direction * offsets[bands[movable]]
+
+    return trial
+
+
+def drape_over_posed_body(
+    gravity: np.ndarray,
+    neutral: np.ndarray,
+    triangles: np.ndarray,
+    mobility: np.ndarray,
+    body_vertices: np.ndarray,
+    body_triangles: np.ndarray,
+    clearance: float,
+    *,
+    outward: np.ndarray | None = None,
+) -> np.ndarray:
     """
-    Keep a deformable wearable clear of the arms and legs after pose transfer.
+    Settle a head-mounted mesh downward in MHR coordinates around body contacts.
 
-    Detect intersections in the posed torso frame and move affected
-    regions outward on their existing front or rear side. Neighboring
-    vertices share the displacement over the wearable's mesh. The
-    mobility weights pin rigid regions and limit motion near attachments.
+    Move each panel's horizontal bands outward as a unit. Lower bands inherit
+    the cumulative displacement. Sample triangle interiors to detect contacts
+    between bands, including when both ends of a triangle are individually free.
 
     Parameters
     ----------
-    body : WearableBody
-        Posed body geometry, joint transforms, and skinning weights.
-    vertices : numpy.ndarray
-        Posed wearable positions of shape ``(V, 3)`` in MHR centimetres.
+    gravity, neutral : numpy.ndarray
+        Initial hanging and neutral wearable vertices in MHR centimetres.
+        Neutral heights define bands in the material.
     triangles : numpy.ndarray
-        Wearable triangles used to propagate contact offsets.
-    sides : numpy.ndarray
-        Front (``1``) or rear (``-1``) attachment for each vertex.
+        Wearable mesh triangles.
     mobility : numpy.ndarray
-        Per-vertex deformation weight between zero and one.
+        Per-vertex deformation weight in [0, 1]. Zero anchors the vertex.
+        Free vertices share the displacement of their band.
+    body_vertices, body_triangles : numpy.ndarray
+        Posed mannequin vertices in the same frame and their triangle indices.
     clearance : float
-        Gap from the limb surface in centimetres.
+        Requested gap from the body's volume in centimetres.
+    outward : numpy.ndarray or None, optional
+        Front and rear X/Z directions, which are opposite vectors. Without an
+        explicit direction, each panel moves out along Z on its own side.
 
     Returns
     -------
     numpy.ndarray
-        Posed wearable positions after bounded contact correction.
+        Posed wearable vertices in the same order as the input.
     """
-    axes = body.rotations[body.joint_names.index('c_spine3')]
-    axes = axes / np.linalg.norm(axes[:, 0])
-    points = vertices @ axes
-    posed = body.posed_vertices @ axes
     movable = mobility > 0
-    obstacles = [
-        posed[faces]
-        for faces in _limb_triangle_groups(body.triangles, body.skin_weights, body.joint_names)
-    ]
-    displacement = np.zeros(len(points))
 
-    for _ in range(MAX_CONTACT_PASSES):
-        samples = points[movable].copy()
-        samples[:, 2] += (sides * displacement * mobility)[movable]
-        contacts = np.zeros(len(samples))
+    if not movable.any():
+        return gravity
 
-        for faces in obstacles:
-            contacts = np.maximum(
-                contacts,
-                _limb_penetration(samples, faces, sides[movable], clearance),
-            )
+    axis = np.array([0., 1.])
+    sides = np.zeros(len(gravity), dtype=int)
 
-        target = np.minimum(displacement[movable] + contacts, MAX_DISPLACEMENT_CM)
-        changed = target > displacement[movable] + CONTACT_EPSILON_CM
+    if outward is not None:
+        lengths = np.linalg.norm(outward, axis=1)
+        if lengths.max() > 1e-8:
+            i = lengths.argmax()
+            axis = outward[i] / lengths[i]
+            sides = np.sign(outward @ axis).astype(int)
 
-        if not changed.any():
-            break
+    # Rotate about Y so both panel directions lie on the depth axis of the grid.
+    x, z = axis
+    frame = np.array([[z, 0, x], [0, 1, 0], [-x, 0, z]])
+    points = gravity @ frame
+    body = body_vertices @ frame
+    grid = _contact_grid(body, body_triangles, clearance)
+    labels = _panels(triangles, movable, sides)
+    result = points.copy()
+    body_center = (body[:, 2].min() + body[:, 2].max()) / 2
 
-        seeds = np.zeros(len(points))
-        seeds[movable] = np.where(changed, target, 0)
+    for label in np.unique(labels[movable]):
+        panel = labels == label
+        vertices = np.flatnonzero(panel)
+        faces = triangles[panel[triangles].any(axis=1)]
+        # Keep anchors on neighboring triangles in place during contact checks.
+        indices = np.union1d(vertices, faces)
+        local_panel = panel[indices]
+        bands = np.full(len(indices), -1, dtype=int)
+        heights = neutral[vertices, 1]
+        bands[local_panel] = np.floor((heights.max() - heights) / BAND_CM).astype(int)
+        direction = sides[vertices[0]] or (1 if points[vertices, 2].mean() >= body_center else -1)
+        fitted = _settle_panel(
+            points[indices], bands, np.searchsorted(indices, faces), grid, direction,
+        )
+        result[vertices] = fitted[local_panel]
 
-        for side in (1, -1):
-            active = movable & (sides == side)
-            side_seeds = np.where(active, seeds, 0)
+    # Reuse the original coordinates of pinned vertices exactly.
+    fitted = gravity.copy()
+    fitted[movable] += (result[movable] - points[movable]) @ frame.T
 
-            if side_seeds.any():
-                spread = _spread_displacement(vertices, triangles, side_seeds, active)
-                displacement = np.maximum(displacement, spread)
-
-    return vertices + (sides * displacement * mobility)[:, None] * axes[:, 2]
+    return fitted

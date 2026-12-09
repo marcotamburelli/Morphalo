@@ -16,7 +16,9 @@ import numpy as np
 import torch
 from PIL import Image
 
-from morphalo.nodes.preprocess.utils.face_color import match_mouth_highlights
+from morphalo.nodes.preprocess.utils.face_color import (
+    match_mouth_highlights, mouth_cavity_color,
+)
 from morphalo.nodes.rendering.rasterize import rasterize_mesh
 from morphalo.nodes.rendering.reproject import (
     fill_enclosed_holes, rasterize_perspective_correspondence, sample_texture,
@@ -43,6 +45,8 @@ _EYE_CORNER_VERTICES = [2_215, 5_828, 10_455, 14_066]
 _FACE_HEIGHT_TOLERANCE = 0.05
 # Vertex on the inner lip boundary of the official 3DDFA-V3 topology.
 _MOUTH_BOUNDARY_VERTEX = 6_038
+# Midline landmark near the base of the nose in the official mesh.
+_MOUTH_MIDLINE_VERTEX = 8_077
 
 # Lower contour in the official 3DDFA-V3 ldm68 order and MediaPipe face oval.
 # Both paths run from one lower cheek through the chin to the other cheek.
@@ -840,11 +844,11 @@ def reconstruction_to_image(
 
 @dataclass(frozen=True)
 class MouthPatch:
-    """Reprojected RGB and valid coverage in a target-frame mouth crop."""
+    """Reprojected RGB and fractional coverage in a target-frame mouth crop."""
 
     region: tuple[slice, slice]
     color: np.ndarray
-    mask: np.ndarray
+    alpha: np.ndarray
 
 
 def mouth_boundary(triangles: np.ndarray) -> np.ndarray | None:
@@ -878,15 +882,62 @@ def mouth_boundary(triangles: np.ndarray) -> np.ndarray | None:
     return None
 
 
-def _mouth_cap(
-    xy: np.ndarray, depth: np.ndarray, boundary: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    rim = xy[boundary]
-    rim_depth = depth[boundary]
-    # Project the 3D centroid using homogeneous image coordinates. The rim
-    # and centroid form a proxy surface spanning the opening in the lips.
-    center = np.average(rim, axis=0, weights=rim_depth)
-    return np.vstack((rim, center)), np.append(rim_depth, rim_depth.mean())
+def _mouth_cylinder(
+    decoded: dict[str, np.ndarray],
+    boundary: np.ndarray,
+    sections: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Project a vertical cylinder segment anchored behind the upper lip."""
+    canonical = decoded['canonical_vertices'].astype(np.float64)
+    camera = decoded['camera_vertices'].astype(np.float64)
+    rim = canonical[boundary]
+    width = np.ptp(rim[:, 0])
+    if width <= 1e-6:
+        return None
+
+    center_x = (
+        canonical[_MOUTH_MIDLINE_VERTEX, 0]
+        if len(canonical) == _FACE_VERTEX_COUNT else 0.0
+    )
+    center_rim = rim[np.abs(rim[:, 0] - center_x) <= 0.25 * width]
+    if not len(center_rim):
+        center_rim = rim
+
+    # Use the upper half of the central lip rim to locate the arc. Width
+    # sets the radius and height, so lowering the jaw can reveal more of
+    # the surface without pulling the texture down with it.
+    upper = center_rim[center_rim[:, 1] >= np.median(center_rim[:, 1])]
+    anchor_y = np.median(upper[:, 1])
+    anchor_z = np.median(upper[:, 2]) - 0.08 * width
+    radius = 0.9 * width
+    x = sections * width
+    z = anchor_z - (radius - np.sqrt(radius**2 - x**2))
+    top = np.column_stack((center_x + x, np.full_like(x, anchor_y + 0.30 * width), z))
+    bottom = top.copy()
+    bottom[:, 1] = anchor_y - 0.85 * width
+    cylinder = np.vstack((top, bottom))
+
+    # Recover the pose and effective projection from the decoded vertices.
+    # The latter includes any screen-space face scale correction already
+    # applied about the eyes in the destination mesh.
+    pose, _, rank, _ = np.linalg.lstsq(
+        np.column_stack((canonical, np.ones(len(canonical)))), camera, rcond=None,
+    )
+    if rank < 4:
+        return None
+    points = cylinder @ pose[:3] + pose[3]
+    depth = points[:, 2]
+    if np.any(depth <= 0):
+        return None
+
+    rays = camera[:, :2] / camera[:, 2, None]
+    projection, _, rank, _ = np.linalg.lstsq(
+        np.column_stack((rays, np.ones(len(rays)))), decoded['screen_vertices'], rcond=None,
+    )
+    if rank < 3:
+        return None
+    xy = (points[:, :2] / depth[:, None]) @ projection[:2] + projection[2]
+    return xy, depth
 
 
 def _mouth_region(xy: np.ndarray, shape: tuple[int, ...]) -> tuple[slice, slice]:
@@ -894,6 +945,36 @@ def _mouth_region(xy: np.ndarray, shape: tuple[int, ...]) -> tuple[slice, slice]
     low = np.clip(np.floor(xy.min(axis=0)).astype(int) - 2, 0, bound)
     high = np.clip(np.ceil(xy.max(axis=0)).astype(int) + 3, 0, bound)
     return slice(low[1], high[1]), slice(low[0], high[0])
+
+
+def _fit_mouth_coordinates(
+    source: np.ndarray, destination: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit the source aperture around its face midline and upper lip in UV."""
+    bounds = []
+    for coordinates in (source, destination):
+        left, right = np.percentile(coordinates[:, 0], [1, 99])
+        center = np.abs(coordinates[:, 0]) <= 0.25 * max(abs(left), abs(right))
+        upper = np.percentile(coordinates[center, 1] if center.any() else coordinates[:, 1], 2)
+        lower = np.percentile(coordinates[:, 1], 99)
+        bounds.append((left, right, upper, lower))
+
+    left, right, top, bottom = bounds[0]
+    target_left, target_right, target_top, target_bottom = bounds[1]
+    if min(-left, right, bottom - top, -target_left, target_right, target_bottom - target_top) <= 1e-5:
+        return np.ones(2), np.zeros(2)
+
+    # Keep U=0 fixed on the facial midline. One horizontal scale covers both
+    # sides without shearing an asymmetric grin. Limit the relative vertical
+    # stretch, then add a small margin under the destination lip contour.
+    horizontal = np.clip(max(target_left / left, target_right / right), 0.85, 1.25)
+    vertical = np.clip(
+        (target_bottom - target_top) / (bottom - top),
+        0.90 * horizontal, 1.25 * horizontal,
+    )
+    scale = np.array([horizontal, vertical]) * 1.03
+    offset = np.array([0.0, target_top - 0.015 * (target_bottom - target_top) - top * scale[1]])
+    return scale, offset
 
 
 def reproject_mouth_opening(
@@ -909,19 +990,19 @@ def reproject_mouth_opening(
     donor_occlusion: np.ndarray | None = None,
 ) -> MouthPatch | None:
     """
-    Reproject visible donor RGB between matching 3D inner-lip caps.
+    Reproject visible donor RGB between matching intraoral cylinders.
 
-    Build a triangle fan on each mesh's inner lip boundary. Rasterize the
-    donor face to locate the visible aperture, then map the destination cap
-    to the donor image using perspective interpolation. Return only pixels
-    inside a reconstructed opening that sample the donor aperture.
+    Build a cylinder segment behind the lips in each mesh's head frame.
+    The mouth width sets its size, and the face midline sets its center.
+    Measure both apertures on the cylinder and fit the donor texture about
+    that center and the upper lip. Both lip openings clip the cylinder.
 
     Parameters
     ----------
     donor_rgb : numpy.ndarray
         Original donor image as uint8 RGB.
     donor, mixed : dict[str, numpy.ndarray]
-        Decoded meshes containing screen vertices and camera-space depths.
+        Decoded meshes containing canonical, camera, and screen vertices.
         They share the same vertex order and triangle topology.
     donor_alignment, target_alignment : AlignedFace
         Transforms from each mesh's model crop to its original image frame.
@@ -942,21 +1023,17 @@ def reproject_mouth_opening(
 
     Notes
     -----
-    The cap uses the 3D lip rim as a proxy for the interior. Its texture
-    contains the teeth and tongue visible in the donor photograph.
+    The cylinder is a proxy for the visible teeth and tongue. Unobserved
+    regions of the destination aperture use a shadow color from the donor.
     """
     donor_affine = donor_alignment.crop_to_image[:2]
     donor_xy = donor['screen_vertices'] @ donor_affine[:, :2].T + donor_affine[:, 2]
     donor_depth = donor['camera_vertices'][:, 2].astype(np.float64)
     affine = target_alignment.crop_to_image[:2]
     mixed_xy = mixed['screen_vertices'] @ affine[:, :2].T + affine[:, 2]
-    mixed_depth = mixed['camera_vertices'][:, 2].astype(np.float64)
-    source_cap, source_z = _mouth_cap(donor_xy, donor_depth, boundary)
-    dest_cap, dest_z = _mouth_cap(mixed_xy, mixed_depth, boundary)
-
-    dest_region = _mouth_region(dest_cap, openings.shape)
+    dest_region = _mouth_region(mixed_xy[boundary], openings.shape)
     dest_openings = openings[dest_region]
-    source_region = _mouth_region(source_cap, donor_rgb.shape)
+    source_region = _mouth_region(donor_xy[boundary], donor_rgb.shape)
     source = donor_rgb[source_region]
     if not dest_openings.any() or not source.size:
         return None
@@ -968,24 +1045,69 @@ def reproject_mouth_opening(
         perspective=True,
     )
     coverage = np.isfinite(depth)
-    aperture = fill_enclosed_holes(coverage) & ~coverage
+    source_opening = fill_enclosed_holes(coverage) & ~coverage
+    aperture = source_opening
     if donor_occlusion is not None:
-        aperture &= donor_occlusion[source_region] == 0
+        aperture = aperture & (donor_occlusion[source_region] == 0)
     if not aperture.any():
         return None
 
-    rim = np.arange(len(boundary))
-    fan = np.column_stack((rim, np.roll(rim, -1), np.full_like(rim, len(rim))))
-    source_homogeneous = np.column_stack(
-        ((source_cap - source_offset) * source_z[:, None], source_z),
+    sections = np.linspace(-0.65, 0.65, 25)
+    source_surface = _mouth_cylinder(donor, boundary, sections)
+    dest_surface = _mouth_cylinder(mixed, boundary, sections)
+    if source_surface is None or dest_surface is None:
+        return None
+    source_xy, source_z = source_surface
+    dest_xy, dest_z = dest_surface
+    source_xy = source_xy @ donor_affine[:, :2].T + donor_affine[:, 2] - source_offset
+    dest_xy = dest_xy @ affine[:, :2].T + affine[:, 2] - dest_offset
+    strand = np.arange(len(sections) - 1)
+    lower = strand + len(sections)
+    cylinder_triangles = np.vstack((
+        np.column_stack((strand, strand + 1, lower)),
+        np.column_stack((strand + 1, lower + 1, lower)),
+    ))
+    uv = np.column_stack((np.tile(sections, 2), np.repeat([0., 1.], len(sections))))
+    source_depth, source_uv = rasterize_mesh(
+        source_xy, source_z, cylinder_triangles, source.shape[:2], uv, perspective=True,
     )
-    depth, projected = rasterize_mesh(
-        dest_cap - dest_offset, dest_z, fan, dest_openings.shape,
-        source_homogeneous, perspective=True,
+    depth, dest_uv = rasterize_mesh(
+        dest_xy, dest_z, cylinder_triangles, dest_openings.shape,
+        uv, perspective=True,
     )
-    valid = dest_openings & np.isfinite(depth) & (projected[..., 2] > 0)
+    source_visible = source_opening & np.isfinite(source_depth)
+    valid = dest_openings & np.isfinite(depth)
+    if not source_visible.any() or not valid.any():
+        return None
+
+    scale, offset = _fit_mouth_coordinates(source_uv[source_visible], dest_uv[valid])
+    donor_uv = (dest_uv[valid] - offset) / scale
+    u, v = donor_uv.T
+    inside = (u >= sections[0]) & (u <= sections[-1]) & (v >= 0) & (v <= 1)
+    valid[valid] = inside
+    if not valid.any():
+        return None
+    u, v = donor_uv[inside].T
+
+    # Recover the donor projection at the adjusted cylinder coordinates.
+    # Each strip has parallel vertical edges, so bilinear interpolation
+    # in homogeneous coordinates evaluates the same surface as its triangles.
+    column = np.interp(u, sections, np.arange(len(sections)))
+    left = np.minimum(column.astype(int), len(sections) - 2)
+    fraction = (column - left)[:, None]
+    homogeneous = np.column_stack((source_xy * source_z[:, None], source_z))
+    top = homogeneous[left] * (1 - fraction) + homogeneous[left + 1] * fraction
+    lower = left + len(sections)
+    bottom = homogeneous[lower] * (1 - fraction) + homogeneous[lower + 1] * fraction
+    projected = top * (1 - v[:, None]) + bottom * v[:, None]
+
     sample_xy = np.full((*dest_openings.shape, 2), -1, dtype=np.float32)
-    sample_xy[valid] = projected[valid, :2] / projected[valid, 2, None]
+    sample_xy[valid] = projected[:, :2] / projected[:, 2, None]
+
+    # A strongly oblique view can expose two depths on the arc at one pixel.
+    # Sample the donor's nearest surface so a hidden side cannot borrow it.
+    nearest = cv2.remap(source_depth.astype(np.float32), sample_xy, None, cv2.INTER_NEAREST)
+    valid[valid] = projected[:, 2] <= nearest[valid] * 1.002
 
     # Premultiply before sampling to keep donor lips and skin out of the
     # bilinear taps along the aperture boundary.
@@ -997,7 +1119,8 @@ def reproject_mouth_opening(
 
     color = np.zeros((*dest_openings.shape, 3), dtype=np.uint8)
     color[valid] = np.rint(sampled[valid, :3] / sampled[valid, 3, None]).astype(np.uint8)
-    return MouthPatch(dest_region, color, valid)
+    alpha = np.where(valid, sampled[..., 3], 0)
+    return MouthPatch(dest_region, color, alpha)
 
 
 def compose_reconstructed_face(
@@ -1022,9 +1145,9 @@ def compose_reconstructed_face(
 
     Close enclosed openings in both silhouettes before warping. Match mouth
     highlights to the reconstructed skin, then composite the patch beneath
-    the rendered lips. Use a solid fill wherever the opening has no usable
-    donor pixels. Feather along the exterior silhouette, then restore
-    protected pixels using occlusion alpha.
+    the rendered lips. Fill missing samples beside the patch with a shadow
+    color derived from the mouth texture. Feather along the exterior
+    silhouette, then restore protected pixels using occlusion alpha.
 
     Parameters
     ----------
@@ -1127,11 +1250,23 @@ def compose_reconstructed_face(
         face = face.copy()
         face[openings] = _FACE_OPENING_GRAY
         if mouth_patch is not None:
-            visible = mouth_patch.mask & openings[mouth_patch.region]
-            face[mouth_patch.region][visible] = match_mouth_highlights(
-                mouth_patch.color[visible], face, mesh_mask, mouth_patch.region,
-                occlusion=occlusion,
-            )
+            visible = (mouth_patch.alpha > 0) & openings[mouth_patch.region]
+            if visible.any():
+                colors = mouth_patch.color[visible]
+                alpha = mouth_patch.alpha[visible, None]
+                lit = match_mouth_highlights(
+                    colors, face, mesh_mask, mouth_patch.region, occlusion=occlusion,
+                )
+                # The aperture can extend beyond the patch crop. Fill only
+                # components reached by the mouth, keeping other holes separate.
+                _, labels = cv2.connectedComponents(openings.astype(np.uint8), connectivity=4)
+                mouth_labels = np.unique(labels[mouth_patch.region][visible])
+                covered = alpha[:, 0] >= 0.9
+                cavity = mouth_cavity_color(colors[covered] if covered.any() else colors)
+                face[np.isin(labels, mouth_labels)] = cavity
+                face[mouth_patch.region][visible] = np.rint(
+                    lit * alpha + cavity * (1 - alpha),
+                ).astype(np.uint8)
 
     composed, _ = composite_face(
         warped,

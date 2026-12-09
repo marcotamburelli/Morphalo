@@ -664,7 +664,7 @@ def test_mixed_texture_preserves_detail_and_ignores_colors_outside_skin():
     np.testing.assert_allclose(half_lab[..., 1:], (base_lab[..., 1:] + full_lab[..., 1:]) / 2, atol=0.6)
 
 
-def test_mouth_cap_reprojects_only_visible_opening_pixels():
+def test_mouth_cylinder_fits_aperture_and_clips_donor_pixels():
     from morphalo.nodes.preprocess.utils.tddfa_geometry import reproject_mouth_opening
 
     xy = np.array([
@@ -677,10 +677,22 @@ def test_mouth_cap_reprojects_only_visible_opening_pixels():
         [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
     ])
     source = np.full((40, 40, 3), [255, 0, 0], dtype=np.uint8)
-    source[15:22, 10:24] = [180, 160, 140]
+    source[15:18, 10:24] = [180, 160, 140]
+    source[18:22, 10:24] = [110, 75, 58]
     alignment = AlignedFace(source, np.eye(3), np.eye(3), np.zeros((5, 2)))
-    donor = _decoded(xy, [8, 10, 10, 8, 8, 10, 10, 8], [0, 0, 0])
-    mixed = _decoded(xy + (4, 3), [10, 8, 8, 10, 10, 8, 8, 10], [0, 0, 0])
+    depth = np.array([9.5, 10.5, 9.5, 10.5, 10, 10, 10, 10])
+
+    def decode(points, offset=(0, 0)):
+        camera_xy = (points - 20) * [1, -1] * depth[:, None] / 80
+        camera = np.column_stack((camera_xy, depth))
+        return {
+            'canonical_vertices': camera * [1, 1, -1],
+            'camera_vertices': camera,
+            'screen_vertices': points + offset,
+        }
+
+    donor = decode(xy)
+    mixed = decode(xy, offset=(4, 3))
     openings = np.zeros(source.shape[:2], dtype=bool)
     openings[18:25, 14:28] = True
 
@@ -688,12 +700,41 @@ def test_mouth_cap_reprojects_only_visible_opening_pixels():
         source, donor, alignment, mixed, alignment, triangles, ring, openings,
     )
     assert patch is not None
-    assert patch.mask.sum() == openings.sum()
-    assert np.all(patch.color[patch.mask] == [180, 160, 140])
+    assert np.count_nonzero(patch.alpha) > 0.9 * openings.sum()
+    assert not np.any(np.all(patch.color[patch.alpha > 0] == [255, 0, 0], axis=1))
+
+    opened_xy = xy.copy()
+    opened_xy[6:8, 1] += 5
+    wider_opening = openings.copy()
+    wider_opening[25:30, 14:28] = True
+    wider = reproject_mouth_opening(
+        source, donor, alignment, decode(opened_xy, offset=(4, 3)), alignment,
+        triangles, ring, wider_opening,
+    )
+    assert wider is not None
+    wide_alpha = np.zeros(openings.shape, dtype=np.float32)
+    wide_alpha[wider.region] = wider.alpha
+    assert np.any(wide_alpha[wider_opening & ~openings] > 0)
+    assert not np.any(wide_alpha[~wider_opening])
+    assert not np.any(np.all(wider.color[wider.alpha > 0] == [255, 0, 0], axis=1))
     assert reproject_mouth_opening(
         source, donor, alignment, mixed, alignment, triangles, ring, openings,
         donor_occlusion=np.ones(source.shape[:2]),
     ) is None
+
+
+def test_mouth_texture_fit_scales_around_midline_and_upper_lip():
+    from morphalo.nodes.preprocess.utils.tddfa_geometry import _fit_mouth_coordinates
+
+    u, v = np.meshgrid(np.linspace(-0.45, 0.40, 100), np.linspace(0.20, 0.40, 30))
+    donor = np.column_stack((u.ravel(), v.ravel()))
+    target = donor * [1.1, 1.2] + [0.0, 0.08]
+
+    scale, offset = _fit_mouth_coordinates(donor, target)
+
+    assert offset[0] == 0
+    assert scale == pytest.approx([1.1 * 1.03, 1.2 * 1.03])
+    assert abs(0.20 * scale[1] + offset[1] - (0.20 * 1.2 + 0.08)) < 0.007
 
 
 def test_optional_render_fields_preserve_visibility_and_color():
