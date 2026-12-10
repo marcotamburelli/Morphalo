@@ -11,6 +11,7 @@ from morphalo.dag import AttachmentSink, NodeRef
 from morphalo.nodes.common.config_resolve import SpecInput, resolve_spec
 from morphalo.nodes.common.io import write_json_sidecar
 from morphalo.nodes.preprocess.utils import SizeExpr, resolve_size_expr, validate_size_expr
+from morphalo.nodes.preprocess.utils.crop_border import CropBorder, read_crop_border
 from morphalo.nodes.preprocess.utils.mask_ops import prepare_output_mask
 from morphalo.nodes.sdxl_resolve import resolve_single_image_path
 
@@ -26,14 +27,17 @@ class Config:
     dilate_radius: int = 0
     close_radius: int = 0
     smoothing_radius: int = 0
+    border: CropBorder | None = None
 
 
 def _read_cfg(spec: dict, node_id: str) -> Config:
     params = spec.get('params', {})
 
     mode = str(params.get('mode', 'default'))
-    if mode not in ('default', 'mask', 'negative-mask'):
+    if mode not in ('default', 'mask', 'negative-mask', 'border'):
         raise ValueError(f"'{node_id}': invalid mode={mode!r}")
+
+    border = read_crop_border(params, mode=mode, node_id=node_id)
 
     mask_params = {
         name: int(params.get(name, 0))
@@ -55,8 +59,10 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
         return Config(
             bbox_format=bbox_format,  # type: ignore[arg-type]
             bbox=None,
-            scale_transform_to_image=bool(params.get('scale_transform_to_image', False)),
+            scale_transform_to_image=bool(
+                params.get('scale_transform_to_image', False)),
             mode=mode,
+            border=border,
             **mask_params,
         )
 
@@ -77,7 +83,8 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
     for value in bbox_value:
         try:
             parsed = value if isinstance(value, str) else int(value)
-            validate_size_expr(parsed, allow_unitless=True, allow_negative=True)
+            validate_size_expr(parsed, allow_unitless=True,
+                               allow_negative=True)
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(
                 f"'{node_id}': invalid params.bbox coordinate {value!r}; "
@@ -89,8 +96,10 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
     return Config(
         bbox_format=bbox_format,  # type: ignore[arg-type]
         bbox=bbox,
-        scale_transform_to_image=bool(params.get('scale_transform_to_image', False)),
+        scale_transform_to_image=bool(
+            params.get('scale_transform_to_image', False)),
         mode=mode,
+        border=border,
         **mask_params,
     )
 
@@ -272,11 +281,22 @@ class BoxCrop(NodeRef):
         Expected structure:
 
         ``params`` : dict
-            ``mode`` : {'default', 'mask', 'negative-mask'}, optional
+            ``mode`` : {'default', 'mask', 'negative-mask', 'border'}, optional
                 Default is ``'default'``: save the rectangular image crop.
                 ``'mask'`` saves a full-frame grayscale mask, white inside the
                 selected rectangle and black outside. ``'negative-mask'``
                 saves the inverse. White marks the region to repaint.
+
+                In ``mode='border'``, the full-frame RGB output shows the external
+                contours of the positive region after mask post-processing.
+
+            ``border_color`` : str, optional
+                Contour color as ``'#RRGGBB'``. Default: ``'#FF0000'``.
+
+            ``border_width`` : int, optional
+                Positive line width in pixels. If omitted, use 0.4% of the
+                longer image side, rounded to the nearest pixel, minimum 2.
+                Both border parameters apply only in ``mode='border'``.
 
             ``bbox_format`` : {'xyxy', 'xywh', 'xyl'}, optional
                 Format of ``bbox``. Default is ``'xyxy'``.
@@ -330,15 +350,21 @@ class BoxCrop(NodeRef):
                 radius in pixels. Zero disables this step. Applied after closing
                 and before smoothing and any negative-mask inversion.
 
-                Used only for mask outputs. Default: ``0``.
+                Used for mask and border outputs. Default: ``0``.
 
             ``close_radius`` : int, optional
                 Non-negative morphological closing radius in pixels for mask
-                outputs. Default: ``0``.
+                and border outputs. Default: ``0``.
 
             ``smoothing_radius`` : int, optional
                 Non-negative Gaussian smoothing radius in pixels for mask
-                outputs. Default: ``0``.
+                and border outputs. Default: ``0``.
+
+                In ``mode='border'``, a positive radius applies Gaussian blur
+                to the mask before thresholding at 128 out of 255. This can
+                round corners or remove thin features. If the thresholded mask
+                is empty, the node raises ``ValueError``. The stroke stays
+                antialiased, with its thickness set by ``border_width``.
 
                 Mask processing order is closing, dilation, smoothing, then
                 optional inversion for ``mode='negative-mask'``. These three
@@ -369,10 +395,10 @@ class BoxCrop(NodeRef):
         The most important fields are:
 
         ``image`` : str
-            Path to the cropped image or full-frame mask, depending on ``mode``.
+            Path to the cropped image, full-frame mask, or annotated image.
 
         ``mode`` : str
-            Output mode: ``'default'``, ``'mask'`` or ``'negative-mask'``.
+            Output mode: ``'default'``, ``'mask'``, ``'negative-mask'``, or ``'border'``.
 
         ``input_size``, ``output_size`` : list[int]
             Input and output dimensions as ``[width, height]``. Mask outputs
@@ -570,9 +596,15 @@ class BoxCrop(NodeRef):
                 close_radius=cfg.close_radius,
                 smoothing_radius=cfg.smoothing_radius,
             )
-            if cfg.mode == 'negative-mask':
-                out_mask = 255 - out_mask
-            output_image = Image.fromarray(out_mask, mode='L')
+            if cfg.border is not None:
+                output_image = cfg.border.draw(
+                    rgb=np.asarray(img.convert('RGB')),
+                    mask=out_mask
+                )
+            else:
+                if cfg.mode == 'negative-mask':
+                    out_mask = 255 - out_mask
+                output_image = Image.fromarray(out_mask, mode='L')
 
         out_dir = Path(output_dir)
 
@@ -634,6 +666,7 @@ class BoxCrop(NodeRef):
                 'dilate_radius': cfg.dilate_radius,
                 'close_radius': cfg.close_radius,
                 'smoothing_radius': cfg.smoothing_radius,
+                **(cfg.border.as_params() if cfg.border else {}),
             },
         }
 

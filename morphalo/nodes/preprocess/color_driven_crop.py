@@ -16,6 +16,7 @@ from morphalo.nodes.preprocess.utils import (CropModeSpec, SizeExpr,
                                              read_shape_cleanup_config,
                                              validate_size_expr)
 from morphalo.nodes.preprocess.utils.color_ops import parse_colors
+from morphalo.nodes.preprocess.utils.crop_border import CropBorder, read_crop_border
 from morphalo.nodes.preprocess.utils.geometry import (
     expand_clip_bbox_by_size_expr, tight_mask_bbox)
 from morphalo.nodes.preprocess.utils.mask_ops import (cleanup_shape_mask,
@@ -48,6 +49,7 @@ class Config:
     close_radius: int
     smoothing_radius: int
     shape_cleanup: dict[str, Any]
+    border: CropBorder | None = None
 
 
 _DEFAULT_ANALYSIS_CLUSTERS = 6
@@ -82,7 +84,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
     params = spec.get('params', {})
 
     mode = str(params.get('mode', 'default'))
-    if mode not in ('default', 'mask', 'negative-mask'):
+    if mode not in ('default', 'mask', 'negative-mask', 'border'):
         raise ValueError(f"'{node_id}': invalid mode={mode!r}")
 
     crop_mode = (
@@ -168,6 +170,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
         analysis_clusters=analysis_clusters,
         num_dominant_colors=num_dominant_colors,
         mode=mode,
+        border=read_crop_border(params, mode=mode, node_id=node_id),
         crop_mode=crop_mode,
         color_policy=color_policy,
         color_scope=color_scope,
@@ -675,8 +678,19 @@ class ColorDrivenCrop(NodeRef):
         Expected structure:
 
         ``params`` : dict
-            ``mode`` : {'default', 'mask', 'negative-mask'}, optional
+            ``mode`` : {'default', 'mask', 'negative-mask', 'border'}, optional
                 Output type. Default: ``'default'``.
+
+                In ``mode='border'``, the full-frame RGB output shows the external
+                contours of the positive region after mask post-processing.
+
+            ``border_color`` : str, optional
+                Contour color as ``'#RRGGBB'``. Default: ``'#FF0000'``.
+
+            ``border_width`` : int, optional
+                Positive line width in pixels. If omitted, use 0.4% of the
+                longer image side, rounded to the nearest pixel, minimum 2.
+                Both border parameters apply only in ``mode='border'``.
 
             ``crop_mode`` : {'trim', 'bbox', 'bbox[w:h]', 'full_frame'}, optional
                 Applies only when ``mode='default'``. Controls RGBA output
@@ -735,8 +749,7 @@ class ColorDrivenCrop(NodeRef):
                 output. This block defines the canonical shape used by the node,
                 so it is applied in every mode. Output-only mask refinements
                 such as ``close_radius``, ``dilate_radius`` and
-                ``smoothing_radius`` are applied later and only for
-                ``mode='mask'`` or ``mode='negative-mask'``.
+                ``smoothing_radius`` are applied later for mask and border outputs.
 
                 Processing order is fixed: ``fill_holes`` ->
                 ``morph_open_radius`` -> ``min_component_area``.
@@ -774,16 +787,22 @@ class ColorDrivenCrop(NodeRef):
                 radius in pixels. Zero disables this step. Applied after closing
                 and before smoothing and any negative-mask inversion.
 
-                Used only for ``mode='mask'`` and ``mode='negative-mask'``.
+                Used for ``mode='mask'``, ``mode='negative-mask'``, and ``mode='border'``.
                 Default: ``0``.
 
             ``close_radius`` : int, optional
-                Morphological closing radius in pixels, used only for full-frame
-                mask outputs. Default: ``0``.
+                Morphological closing radius in pixels, used for full-frame
+                mask and border outputs. Default: ``0``.
 
             ``smoothing_radius`` : int, optional
-                Gaussian smoothing radius in pixels, used only for full-frame
-                mask outputs. Default: ``0``.
+                Gaussian smoothing radius in pixels, used for full-frame
+                mask and border outputs. Default: ``0``.
+
+                In ``mode='border'``, a positive radius applies Gaussian blur
+                to the mask before thresholding at 128 out of 255. This can
+                round corners or remove thin features. If the thresholded mask
+                is empty, the node raises ``ValueError``. The stroke stays
+                antialiased, with its thickness set by ``border_width``.
 
             ``analysis_clusters`` : int or None, optional
                 Advanced automatic-mode K-means cluster limit. If ``None``, an
@@ -948,10 +967,15 @@ class ColorDrivenCrop(NodeRef):
                 smoothing_radius=cfg.smoothing_radius,
             )
 
-            if cfg.mode == 'negative-mask':
-                out_mask_u8 = 255 - out_mask_u8
-
-            output_image = Image.fromarray(out_mask_u8, mode='L')
+            if cfg.border is not None:
+                output_image = cfg.border.draw(
+                    rgb=rgba[:, :, :3],
+                    mask=out_mask_u8
+                )
+            else:
+                if cfg.mode == 'negative-mask':
+                    out_mask_u8 = 255 - out_mask_u8
+                output_image = Image.fromarray(out_mask_u8, mode='L')
             out_x1 = 0
             out_y1 = 0
             out_x2 = w
@@ -983,6 +1007,7 @@ class ColorDrivenCrop(NodeRef):
             'dilate_radius': cfg.dilate_radius,
             'close_radius': cfg.close_radius,
             'smoothing_radius': cfg.smoothing_radius,
+            **(cfg.border.as_params() if cfg.border else {}),
             'postprocess': cfg.shape_cleanup,
         }
         out = {

@@ -47,11 +47,36 @@ def test_generation_preserves_output_alpha_and_metadata(pipeline, tmp_path):
         assert image.mode == 'RGBA'
         assert image.getpixel((0, 0)) == (10, 20, 30, 64)
     metadata = json.loads(Path(out['metadata']).read_text())
+    assert metadata['params']['output'] == 'rgba'
+    assert metadata['params']['background_color'] is None
     assert metadata['params']['num_input_images'] == 0
     assert metadata['model']['dtype'] == 'bfloat16'
     assert metadata['model']['device'] == 'cuda'
     assert metadata['model']['cpu_offload'] is True
     assert 'device_map' not in metadata['model']
+
+
+@pytest.mark.parametrize(('background', 'expected_color', 'expected_pixel'), [
+    ({}, [0, 0, 0], (3, 5, 8)),
+    ({'background_color': '#204060'}, [32, 64, 96], (26, 53, 79)),
+    ({'background_color': [255, 0, 0]}, [255, 0, 0], (194, 5, 8)),
+])
+def test_rgb_output_composites_alpha_over_background(
+    pipeline, tmp_path, background, expected_color, expected_pixel,
+):
+    node = make_node(tmp_path, {
+        'prompt': 'A dragon sticker.',
+        'params': {'output': 'rgb', **background},
+    })
+    out = node.run(tmp_path)
+    with Image.open(out['image']) as image:
+        assert image.mode == 'RGB'
+        assert image.getpixel((0, 0)) == expected_pixel
+    metadata = json.loads(Path(out['metadata']).read_text())
+    assert metadata['params']['output'] == 'rgb'
+    assert metadata['params']['background_color'] == expected_color
+    assert 'output' not in pipeline[0]
+    assert 'background_color' not in pipeline[0]
 
 
 def test_edit_preserves_alpha_order_and_prompt_override(pipeline, tmp_path):
@@ -106,9 +131,12 @@ def test_rejects_more_than_ten_references_before_loading(monkeypatch, tmp_path):
     ({'prompt': ''}, 'non-empty prompt'),
     ({'prompt': 'x', 'params': {'guidance_scale': 4}}, 'true_cfg_scale'),
     ({'prompt': 'x', 'params': {'steps': 0}}, 'steps must be > 0'),
+    ({'prompt': 'x', 'params': {'output': 'jpeg'}}, 'params.output'),
+    ({'prompt': 'x', 'params': {'output': 'rgb', 'background_color': 'bogus'}}, 'invalid color'),
     ({'prompt': 'x', 'model': {'device_map': 'balanced'}}, 'model.device and model.cpu_offload'),
 ])
-def test_invalid_configuration_fails_before_loading(tmp_path, spec, message):
+def test_invalid_configuration_fails_before_loading(monkeypatch, tmp_path, spec, message):
+    monkeypatch.setattr(qwen_image21, 'get_qwen_image21_pipe', lambda **kw: pytest.fail('Loaded model'))
     with pytest.raises(ValueError, match=message):
         make_node(tmp_path, spec).run(tmp_path)
 

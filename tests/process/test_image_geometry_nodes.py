@@ -944,6 +944,54 @@ def test_box_crop_requires_bbox_or_transform_bbox(tmp_path):
         node.run(tmp_path)
 
 
+def test_box_crop_border_draws_dilated_selection_on_full_image(tmp_path):
+    src = tmp_path / 'src.png'
+    original = (23, 45, 67)
+    color = (19, 171, 126)
+    Image.new('RGB', (48, 36), color=original).save(src)
+
+    with DAG('test', out_dir=tmp_path):
+        node = BoxCrop(name='crop', path=src, spec={'params': {
+            'mode': 'border',
+            'bbox': [12, 10, 36, 26],
+            'dilate_radius': 4,
+            'border_color': '#13AB7E',
+            'border_width': 2,
+        }})
+
+    out = node.run(tmp_path)
+    with Image.open(out['image']) as image:
+        assert image.mode == 'RGB'
+        assert image.size == (48, 36)
+        assert image.getpixel((8, 18)) == color
+        assert image.getpixel((12, 18)) == original
+        assert image.getpixel((24, 18)) == original
+        assert image.getpixel((0, 0)) == original
+
+    assert out['params']['border_color'] == '#13AB7E'
+    assert out['params']['border_width'] == 2
+
+
+@pytest.mark.parametrize(('param', 'value'), [
+    ('border_color', 'red'), ('border_width', 0), ('border_width', 2.5),
+])
+def test_box_crop_border_params_are_validated_only_in_border_mode(tmp_path, param, value):
+    src = tmp_path / 'src.png'
+    Image.new('RGB', (16, 16)).save(src)
+    params = {'bbox': [2, 2, 14, 14], param: value}
+
+    with DAG('test', out_dir=tmp_path):
+        border = BoxCrop(name='border', path=src, spec={'params': {**params, 'mode': 'border'}})
+        mask = BoxCrop(name='mask', path=src, spec={'params': {**params, 'mode': 'mask'}})
+
+    with pytest.raises(ValueError, match=param):
+        border.run(tmp_path)
+    out = mask.run(tmp_path)
+    assert param not in out['params']
+    with Image.open(out['image']) as image:
+        assert image.mode == 'L'
+
+
 def test_image_stack_transform_uses_new_crop_contract(tmp_path):
     src = tmp_path / 'layer.png'
     Image.new('RGBA', (4, 4), color=(255, 0, 0, 255)).save(src)

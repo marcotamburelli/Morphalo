@@ -1,4 +1,5 @@
 from .alpha_mask import AlphaMask
+from .annotate import Annotate
 from .any_crop import AnyCrop
 from .box_crop import BoxCrop
 from .color_driven_crop import ColorDrivenCrop
@@ -17,6 +18,7 @@ from .visual_reference_selector import VisualReferenceSelector
 
 __all__ = [
     'AlphaMask',
+    'Annotate',
     'AnyCrop',
     'BoxCrop',
     'ColorDrivenCrop',

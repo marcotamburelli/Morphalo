@@ -22,6 +22,7 @@ from morphalo.nodes.preprocess.utils import (CropModeSpec, SizeExpr,
                                              parse_crop_mode,
                                              read_shape_cleanup_config,
                                              validate_size_expr)
+from morphalo.nodes.preprocess.utils.crop_border import CropBorder, read_crop_border
 from morphalo.nodes.preprocess.utils.geometry import (
     expand_clip_bbox_by_size_expr, tight_mask_bbox)
 from morphalo.nodes.preprocess.utils.mask_ops import (
@@ -29,7 +30,7 @@ from morphalo.nodes.preprocess.utils.mask_ops import (
 from morphalo.nodes.preprocess.utils.mask_selection import \
     select_image_side_mask_candidate
 from morphalo.nodes.preprocess.utils.sapiens2_seg import (SAPIENS2_CLASSES,
-                                                         predict_segments)
+                                                          predict_segments)
 from morphalo.nodes.sdxl_resolve import resolve_single_image_path
 from morphalo.nodes.vision.face_region import (eye_mask_from_landmarks,
                                                eyebrow_mask_from_landmarks,
@@ -89,6 +90,7 @@ class Config:
     pose_landmarker_task: str
     smoothing_radius: int
     shape_cleanup: dict[str, Any]
+    border: CropBorder | None = None
 
 
 def _read_cfg(spec: dict, node_id: str) -> Config:
@@ -100,7 +102,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
     dtype = resolve_dtype(str(model.get('dtype', 'bf16')))
 
     mode = str(params.get('mode', 'default'))
-    if mode not in ('default', 'mask', 'negative-mask'):
+    if mode not in ('default', 'mask', 'negative-mask', 'border'):
         raise ValueError(f"'{node_id}': Invalid mode={mode!r}")
 
     crop_mode = (
@@ -154,6 +156,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
         dtype=dtype,
         segment_model=segment_model,
         mode=mode,
+        border=read_crop_border(params, mode=mode, node_id=node_id),
         crop_mode=crop_mode,
         box_margin=box_margin,
         chin_margin=chin_margin,
@@ -565,7 +568,7 @@ class FaceCrop(CudaPostRunMixin, NodeRef):
             'anatomical-right-eyebrow'}, optional
                 Facial region to extract. Default: ``'face'``.
 
-            ``mode`` : {'default', 'mask', 'negative-mask'}, optional
+            ``mode`` : {'default', 'mask', 'negative-mask', 'border'}, optional
                 Output type:
 
                 - ``'default'``:
@@ -576,6 +579,17 @@ class FaceCrop(CudaPostRunMixin, NodeRef):
                   inverted full-frame mask (white = background).
 
                 Default: ``'default'``.
+
+                In ``mode='border'``, the full-frame RGB output shows the external
+                contours of the positive region after mask post-processing.
+
+            ``border_color`` : str, optional
+                Contour color as ``'#RRGGBB'``. Default: ``'#FF0000'``.
+
+            ``border_width`` : int, optional
+                Positive line width in pixels. If omitted, use 0.4% of the
+                longer image side, rounded to the nearest pixel, minimum 2.
+                Both border parameters apply only in ``mode='border'``.
 
             ``crop_mode`` : {'bbox', 'bbox[w:h]', 'trim', 'full_frame'}, optional
                 Applies only when ``mode='default'`` and controls the spatial
@@ -637,8 +651,7 @@ class FaceCrop(CudaPostRunMixin, NodeRef):
                 output. This block defines the canonical shape used by the node,
                 so it is applied in every mode. Output-only mask refinements
                 such as ``close_radius``, ``dilate_radius`` and
-                ``smoothing_radius`` are applied later and only for
-                ``mode='mask'`` or ``mode='negative-mask'``.
+                ``smoothing_radius`` are applied later for mask and border outputs.
 
                 Processing order is fixed: ``fill_holes`` ->
                 ``morph_open_radius`` -> ``min_component_area``.
@@ -714,6 +727,12 @@ class FaceCrop(CudaPostRunMixin, NodeRef):
 
             ``smoothing_radius`` : int, optional
                 Gaussian smoothing radius in pixels.
+
+                In ``mode='border'``, a positive radius applies Gaussian blur
+                to the mask before thresholding at 128 out of 255. This can
+                round corners or remove thin features. If the thresholded mask
+                is empty, the node raises ``ValueError``. The stroke stays
+                antialiased, with its thickness set by ``border_width``.
 
                 Smoothing is applied before optional inversion. In
                 ``mode='mask'``, it softens the repaintable selected region. In
@@ -811,10 +830,9 @@ class FaceCrop(CudaPostRunMixin, NodeRef):
     - Mask outputs are always full-frame and aligned to the original image size.
     - In ``mode='default'``, ``crop_mode`` controls whether the output is a
       target-local RGBA cutout, a bbox crop, or a full-frame RGBA canvas.
-    - In ``mode='mask'`` and ``mode='negative-mask'``, ``crop_mode`` is ignored
-      because mask outputs are always full-frame.
-    - ``dilate_radius``, ``close_radius`` and ``smoothing_radius`` affect only
-      full-frame mask outputs. In ``mode='default'``, the RGBA alpha is derived
+    - The mask and border modes ignore ``crop_mode`` and produce full-frame outputs.
+    - ``dilate_radius``, ``close_radius`` and ``smoothing_radius`` affect
+      full-frame mask and border outputs. In ``mode='default'``, the RGBA alpha is derived
       directly from the selected mask after connected-component cleanup.
     - ``target='face'`` and ``target='face-neck'`` use Sapiens2.
     - Eye and eyebrow targets do not load Sapiens2.
@@ -1146,10 +1164,16 @@ class FaceCrop(CudaPostRunMixin, NodeRef):
                 smoothing_radius=cfg.smoothing_radius,
             )
 
-            if cfg.mode == 'negative-mask':
-                full_mask = 255 - full_mask
-
-            Image.fromarray(full_mask, mode='L').save(out_path)
+            if cfg.border is not None:
+                output_image = cfg.border.draw(
+                    rgb=img_rgb,
+                    mask=full_mask
+                )
+            else:
+                if cfg.mode == 'negative-mask':
+                    full_mask = 255 - full_mask
+                output_image = Image.fromarray(full_mask, mode='L')
+            output_image.save(out_path)
 
         dbg_path = None
         if cfg.save_debug:
@@ -1195,6 +1219,7 @@ class FaceCrop(CudaPostRunMixin, NodeRef):
                 'close_radius': cfg.close_radius,
                 'expansion': cfg.expansion,
                 'smoothing_radius': cfg.smoothing_radius,
+                **(cfg.border.as_params() if cfg.border else {}),
                 'postprocess': cfg.shape_cleanup,
             },
             **({} if not resolved_labels else {

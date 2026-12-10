@@ -1,10 +1,42 @@
 import numpy as np
+import torch
+from PIL import Image
 
+from morphalo.dag import DAG
+from morphalo.nodes.preprocess import sapiens2_segment_crop
 from morphalo.nodes.preprocess.sapiens2_segment_crop import (
-    parse_target_specs, resolve_parsed_target, segment_part_masks)
+    Sapiens2SegmentCrop, parse_target_specs, resolve_parsed_target,
+    segment_part_masks)
 from morphalo.nodes.preprocess.utils.mask_ops import \
     cleanup_shape_mask_by_parts
 from morphalo.nodes.preprocess.utils.sapiens2_seg import SAPIENS2_CLASSES
+
+
+def test_border_marks_each_selected_hand_without_filling_it(tmp_path, monkeypatch):
+    src = tmp_path / 'src.png'
+    original = (23, 45, 67)
+    Image.new('RGB', (50, 30), color=original).save(src)
+    segments = np.zeros((30, 50), dtype=np.int64)
+    segments[8:22, 6:20] = SAPIENS2_CLASSES['left-hand']
+    segments[8:22, 30:44] = SAPIENS2_CLASSES['right-hand']
+    monkeypatch.setattr(
+        sapiens2_segment_crop, 'predict_segments',
+        lambda *args, **kwargs: (segments, torch.float32),
+    )
+
+    with DAG('test', out_dir=tmp_path):
+        node = Sapiens2SegmentCrop(name='hands', path=src, spec={
+            'model': {'device': 'cpu'},
+            'params': {'mode': 'border', 'target': 'hands'},
+        })
+
+    out = node.run(tmp_path)
+    with Image.open(out['image']) as image:
+        assert image.size == (50, 30)
+        assert image.getpixel((6, 14)) == (255, 0, 0)
+        assert image.getpixel((30, 14)) == (255, 0, 0)
+        assert image.getpixel((12, 14)) == original
+        assert image.getpixel((25, 14)) == original
 
 
 def test_sapiens2_label_ids_match_official_taxonomy():

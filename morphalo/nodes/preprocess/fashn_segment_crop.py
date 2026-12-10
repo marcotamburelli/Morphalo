@@ -20,6 +20,7 @@ from morphalo.nodes.preprocess.utils import (CropModeSpec, SizeExpr,
                                              read_shape_cleanup_config,
                                              resolve_segment_target_labels,
                                              validate_size_expr)
+from morphalo.nodes.preprocess.utils.crop_border import CropBorder, read_crop_border
 from morphalo.nodes.preprocess.utils.crop_debug import write_mask_debug_overlay
 from morphalo.nodes.preprocess.utils.geometry import (
     expand_clip_bbox_by_size_expr, tight_mask_bbox)
@@ -73,6 +74,7 @@ class Config:
     smoothing_radius: int
     save_debug: bool
     shape_cleanup: dict[str, Any]
+    border: CropBorder | None = None
 
 
 def _read_cfg(spec: dict, node_id: str) -> Config:
@@ -87,7 +89,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
     )
 
     mode = str(params.get('mode', 'default'))
-    if mode not in ('default', 'mask', 'negative-mask'):
+    if mode not in ('default', 'mask', 'negative-mask', 'border'):
         raise ValueError(f"'{node_id}': invalid mode={mode!r}")
 
     crop_mode = (
@@ -119,6 +121,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
         dtype=dtype,
         segment_model=segment_model,
         mode=mode,
+        border=read_crop_border(params, mode=mode, node_id=node_id),
         crop_mode=crop_mode,
         target=target,
         box_margin=box_margin,
@@ -390,8 +393,7 @@ class FashnSegmentCrop(CudaPostRunMixin, NodeRef):
         coordinates. The RGB channels contain the original image and the alpha
         channel contains the selected semantic mask.
 
-    For ``mode='mask'`` and ``mode='negative-mask'``, ``crop_mode`` is ignored
-    because mask outputs are always full-frame.
+    The mask and border modes ignore ``crop_mode`` and produce full-frame outputs.
 
     Mask post-processing
     --------------------
@@ -452,7 +454,7 @@ class FashnSegmentCrop(CudaPostRunMixin, NodeRef):
                 Atomic or composite semantic target, or a sequence combining
                 atomic labels and composite aliases. Default: ``'person'``.
 
-            ``mode`` : {'default', 'mask', 'negative-mask'}, optional
+            ``mode`` : {'default', 'mask', 'negative-mask', 'border'}, optional
                 Output type.
 
                 - ``'default'``: write an RGBA crop/cutout.
@@ -462,6 +464,17 @@ class FashnSegmentCrop(CudaPostRunMixin, NodeRef):
                   the background is white and the selected region is protected.
 
                 Default: ``'default'``.
+
+                In ``mode='border'``, the full-frame RGB output shows the external
+                contours of the positive region after mask post-processing.
+
+            ``border_color`` : str, optional
+                Contour color as ``'#RRGGBB'``. Default: ``'#FF0000'``.
+
+            ``border_width`` : int, optional
+                Positive line width in pixels. If omitted, use 0.4% of the
+                longer image side, rounded to the nearest pixel, minimum 2.
+                Both border parameters apply only in ``mode='border'``.
 
             ``crop_mode`` : {'trim', 'bbox', 'bbox[w:h]', 'full_frame'}, optional
                 Applies only when ``mode='default'``.
@@ -491,8 +504,7 @@ class FashnSegmentCrop(CudaPostRunMixin, NodeRef):
                 output. This block defines the canonical shape used by the node,
                 so it is applied in every mode. Output-only mask refinements
                 such as ``close_radius``, ``dilate_radius`` and
-                ``smoothing_radius`` are applied later and only for
-                ``mode='mask'`` or ``mode='negative-mask'``.
+                ``smoothing_radius`` are applied later for mask and border outputs.
 
                 Processing order is fixed: ``fill_holes`` ->
                 ``morph_open_radius`` -> ``min_component_area``.
@@ -530,16 +542,22 @@ class FashnSegmentCrop(CudaPostRunMixin, NodeRef):
                 radius in pixels. Zero disables this step. Applied after closing
                 and before smoothing and any negative-mask inversion.
 
-                Used only for ``mode='mask'`` and ``mode='negative-mask'``.
+                Used for ``mode='mask'``, ``mode='negative-mask'``, and ``mode='border'``.
                 Default: ``0``.
 
             ``close_radius`` : int, optional
-                Morphological closing radius in pixels, used only for
-                full-frame mask outputs. Default: ``0``.
+                Morphological closing radius in pixels, used for
+                full-frame mask and border outputs. Default: ``0``.
 
             ``smoothing_radius`` : int, optional
-                Gaussian smoothing radius in pixels, used only for full-frame
-                mask outputs. Default: ``0``.
+                Gaussian smoothing radius in pixels, used for full-frame
+                mask and border outputs. Default: ``0``.
+
+                In ``mode='border'``, a positive radius applies Gaussian blur
+                to the mask before thresholding at 128 out of 255. This can
+                round corners or remove thin features. If the thresholded mask
+                is empty, the node raises ``ValueError``. The stroke stays
+                antialiased, with its thickness set by ``border_width``.
 
         ``debug`` : dict
             ``save_debug`` : bool, optional
@@ -626,8 +644,8 @@ class FashnSegmentCrop(CudaPostRunMixin, NodeRef):
     -----
     - Mask outputs are always full-frame and aligned to the original image size.
     - ``box_margin`` is applied only to mask-derived default-output crop boxes.
-    - ``dilate_radius``, ``close_radius`` and ``smoothing_radius`` affect only
-      full-frame mask outputs. In ``mode='default'``, RGBA alpha is derived
+    - ``dilate_radius``, ``close_radius`` and ``smoothing_radius`` affect
+      full-frame mask and border outputs. In ``mode='default'``, RGBA alpha is derived
       directly from the selected semantic mask.
     - The FASHN human parser returns aggregate classes such as ``hands`` and
       ``feet``; side-specific targets such as ``left-hand`` and ``right-foot``
@@ -787,10 +805,15 @@ class FashnSegmentCrop(CudaPostRunMixin, NodeRef):
                 smoothing_radius=cfg.smoothing_radius,
             )
 
-            if cfg.mode == 'negative-mask':
-                out_mask_u8 = 255 - out_mask_u8
-
-            output_image = Image.fromarray(out_mask_u8, mode='L')
+            if cfg.border is not None:
+                output_image = cfg.border.draw(
+                    rgb=rgb,
+                    mask=out_mask_u8
+                )
+            else:
+                if cfg.mode == 'negative-mask':
+                    out_mask_u8 = 255 - out_mask_u8
+                output_image = Image.fromarray(out_mask_u8, mode='L')
 
         output_image.save(out_path)
 
@@ -817,6 +840,7 @@ class FashnSegmentCrop(CudaPostRunMixin, NodeRef):
             'dilate_radius': cfg.dilate_radius,
             'close_radius': cfg.close_radius,
             'smoothing_radius': cfg.smoothing_radius,
+            **(cfg.border.as_params() if cfg.border else {}),
             'postprocess': cfg.shape_cleanup,
         }
 

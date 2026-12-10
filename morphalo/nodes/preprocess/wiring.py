@@ -13,10 +13,188 @@ from pathlib import Path
 
 from morphalo.dag import AttachmentSink, NodeRef
 from morphalo.nodes.preprocess.utils.color_ops import parse_color
+from morphalo.nodes.preprocess.utils.crop_border import CropBorder, parse_crop_border
 from morphalo.nodes.sdxl_resolve import resolve_image_paths
 
 
 FACE_SOURCE_CHANNELS = ('identity', 'expression', 'color', 'jaw-span')
+
+
+@dataclass(frozen=True)
+class AnnotationMaskSpec:
+    """
+    Describe one mask slot and its contour settings.
+
+    Attributes
+    ----------
+    index : int
+        Unique slot index. Higher indices are drawn above lower indices.
+    border : CropBorder
+        Color and width of the mask contour.
+    """
+
+    index: int
+    border: CropBorder
+
+    @property
+    def input_id(self) -> str:
+        """Return the DAG input identifier, of the form ``mask:<index>``."""
+        return f'mask:{self.index}'
+
+
+class AnnotationMaskRegistry:
+    """
+    Declare mask attachments for an annotation node during DAG construction.
+
+    Access the registry through ``annotated.masks``. Use :meth:`add` to
+    declare each slot and obtain an attachment sink. At runtime,
+    :class:`AnnotationMaskBundle` resolves the wired masks.
+
+    Parameters
+    ----------
+    owner : NodeRef
+        DAG node that receives the declared masks.
+
+    Attributes
+    ----------
+    specs : tuple[AnnotationMaskSpec, ...]
+        Snapshot of the registered slots in declaration order.
+    """
+
+    def __init__(self, owner: NodeRef):
+        self._owner = owner
+        self._specs: dict[int, AnnotationMaskSpec] = {}
+
+    @property
+    def specs(self) -> tuple[AnnotationMaskSpec, ...]:
+        """Return the registered slots in declaration order."""
+        return tuple(self._specs.values())
+
+    def add(
+        self,
+        index: int,
+        *,
+        border_color: str = '#FF0000',
+        border_width: int | None = None,
+    ) -> AttachmentSink:
+        """
+        Declare a mask slot and return its attachment sink.
+
+        Connect a mask provider to the returned sink with ``>>``. Each slot
+        accepts one upstream edge whose payload resolves to a single image
+        through ``image``, ``images``, or ``path``. The mask must match the
+        dimensions and coordinate frame of the base image.
+
+        Parameters
+        ----------
+        index : int
+            Unique nonnegative slot index within the node. Contours are
+            drawn in ascending index order, so higher indices are drawn over
+            lower indices where their strokes overlap.
+        border_color : str, optional
+            RGB contour color in ``'#RRGGBB'`` format. Default is ``'#FF0000'``.
+        border_width : int or None, optional
+            Stroke width as an integer from 1 to 32767 pixels. The default
+            ``None`` uses 0.4% of the longer base image side, rounded to the
+            nearest pixel with a minimum of 2 pixels.
+
+        Returns
+        -------
+        AttachmentSink
+            Sink for a single mask under ``mask:<index>``.
+
+        Raises
+        ------
+        ValueError
+            If the index is a boolean, a negative or non-integer value, or
+            already registered. Also raised if the color format or width
+            is invalid.
+
+        Notes
+        -----
+        This method records the slot during DAG construction.
+        :class:`AnnotationMaskBundle` resolves the wired paths at runtime.
+        The annotation node extracts external contours from mask pixels
+        at or above 128 on the 8-bit grayscale scale. An empty selection or
+        a size mismatch raises an error that identifies the slot.
+
+        Examples
+        --------
+        Draw a hand mask in red and a shirt mask in blue on the same image.
+
+        .. code-block:: python
+
+            original >> annotated
+            hand_mask >> annotated.masks.add(0, border_color='#FF0000')
+            shirt_mask >> annotated.masks.add(1, border_color='#00BFFF', border_width=6)
+        """
+        node_id = self._owner.id
+        if not isinstance(index, Integral) or isinstance(index, bool) or index < 0:
+            raise ValueError(f"'{node_id}': mask index must be a nonnegative integer")
+        if index in self._specs:
+            raise ValueError(f"'{node_id}': duplicate mask index {index}")
+
+        border = parse_crop_border(
+            color=border_color,
+            width=border_width,
+            node_id=f'{node_id}: mask:{index}',
+        )
+        spec = AnnotationMaskSpec(index=int(index), border=border)
+        sink = AttachmentSink(name=spec.input_id, target=self._owner, input_id=spec.input_id)
+        self._specs[spec.index] = spec
+
+        return sink
+
+
+class AnnotationMaskBundle:
+    """
+    Resolve declared annotation masks and order them for drawing.
+
+    Parameters
+    ----------
+    specs : tuple[AnnotationMaskSpec, ...]
+        Registered mask slots. At least one slot is required.
+    node_id : str
+        Identifier of the owning node, included in errors.
+    input : dict or None
+        Runtime payloads keyed by ``mask:<index>``. Each slot must resolve
+        to one image path under ``image``, ``images``, or ``path``.
+
+    Attributes
+    ----------
+    layers : list[tuple[AnnotationMaskSpec, pathlib.Path]]
+        Mask settings and resolved paths in ascending index order.
+
+    Raises
+    ------
+    ValueError
+        If there are no slots or a slot fails to resolve to one path.
+    FileNotFoundError
+        If a supplied path does not point to an existing file.
+    """
+
+    def __init__(
+        self,
+        specs: tuple[AnnotationMaskSpec, ...],
+        *,
+        node_id: str,
+        input: dict | None,
+    ):
+        if not specs:
+            raise ValueError(f"'{node_id}': declare at least one mask with masks.add()")
+
+        self.layers: list[tuple[AnnotationMaskSpec, Path]] = []
+        for spec in sorted(specs, key=lambda spec: spec.index):
+            paths = resolve_image_paths(
+                node_id=node_id,
+                path=None,
+                input=input,
+                input_key=spec.input_id,
+            )
+            if len(paths) != 1:
+                raise ValueError(f"'{node_id}': {spec.input_id} requires exactly one image")
+
+            self.layers.append((spec, paths[0]))
 
 
 @dataclass(frozen=True)

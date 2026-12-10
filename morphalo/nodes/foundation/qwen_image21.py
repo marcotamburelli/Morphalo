@@ -1,18 +1,24 @@
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from PIL import Image
+
 from morphalo.cache.models import dtype_key, evict_qwen_image21_pipe, get_qwen_image21_pipe
 from morphalo.dag import AttachmentSink, NodeRef
-from morphalo.nodes.common.config_resolve import SpecInput, resolve_dtype, resolve_spec
+from morphalo.nodes.common.config_resolve import SpecInput, resolve_spec
 from morphalo.core.cuda_mem import cleanup_torch_cuda, synchronize_torch_cuda
 from morphalo.nodes.common.cuda_stat import cuda_mem_stats, cuda_prerun, cuda_sync
 from morphalo.nodes.common.device import is_cuda_device
 from morphalo.nodes.common.io import save_image
 from morphalo.nodes.foundation.qwen_utils import (
+    DEFAULT_QWEN_IMAGE21_MODEL_ID as DEFAULT_QWEN_IMAGE21_MODEL_ID,
+    QWEN_IMAGE21_TURBO_MODEL_ID as QWEN_IMAGE21_TURBO_MODEL_ID,
     qwen_cpu_generator,
-    resolve_qwen_image_edit_params,
+    resolve_qwen_image21_device,
+    resolve_qwen_image21_model_config,
+    resolve_qwen_image21_params,
     resolve_qwen_seed,
 )
 from morphalo.nodes.foundation.wiring import ImageSequenceMixin
@@ -20,10 +26,6 @@ from morphalo.nodes.image_output import ImageOutputMixin
 from morphalo.nodes.io import finalize_image_output
 from morphalo.nodes.wiring.mixins import PromptMixin
 from morphalo.nodes.wiring.prompt import PromptBundle
-
-
-DEFAULT_QWEN_IMAGE21_MODEL_ID = 'Qwen/Qwen-Image-2.1'
-QWEN_IMAGE21_TURBO_MODEL_ID = 'Qwen/Qwen-Image-2.1-Turbo'
 
 
 @dataclass
@@ -34,7 +36,8 @@ class QwenImage21(ImageOutputMixin, ImageSequenceMixin, PromptMixin, NodeRef):
     This node runs the Diffusers ``QwenImage21Pipeline``. With no image inputs,
     it generates an image from text. With one or more image inputs, it performs
     instruction-driven editing using an ordered sequence of up to ten reference
-    images. Alpha channels are preserved in reference images and the output PNG.
+    images. Alpha channels are preserved in reference images and, by default,
+    in the output PNG.
 
     The node defaults to ``'Qwen/Qwen-Image-2.1'``. The Turbo checkpoint can be
     selected through ``model.id``. Both model weights are subject to the Qwen
@@ -104,6 +107,12 @@ class QwenImage21(ImageOutputMixin, ImageSequenceMixin, PromptMixin, NodeRef):
           denoising steps. When omitted, the pipeline default of ``True`` is
           used. Disabling it can change results in reduced precision, even
           with the same seed.
+        - ``output`` : {'rgba', 'rgb'}, optional
+          Defaults to ``'rgba'``, which saves the pipeline image as generated.
+          ``'rgb'`` composites it over an opaque background before saving.
+        - ``background_color`` : str or sequence of three RGB values, optional
+          Background used for ``output='rgb'``. Accepts a color name, hex code,
+          or RGB triplet with values from 0 to 255. Defaults to ``'black'``.
 
         ``prompt`` and ``negative_prompt`` follow the standard
         :class:`PromptBundle` contract. An upstream bundle attached through
@@ -144,7 +153,7 @@ class QwenImage21(ImageOutputMixin, ImageSequenceMixin, PromptMixin, NodeRef):
         - ``id`` : str
           Node identifier within the DAG.
         - ``image`` : str
-          Path to the generated PNG, preserving the pipeline's alpha channel.
+          Path to the generated PNG in the configured output mode.
         - ``seed`` : int
           Resolved seed used for generation.
         - ``metadata`` : str
@@ -180,8 +189,7 @@ class QwenImage21(ImageOutputMixin, ImageSequenceMixin, PromptMixin, NodeRef):
     @property
     def uses_cuda(self) -> bool:
         spec = resolve_spec(self.spec)
-        model = spec.get('model') or {}
-        return is_cuda_device(model.get('device', 'cuda'))
+        return is_cuda_device(resolve_qwen_image21_device(spec))
 
     def condition(self, idx: int) -> AttachmentSink:
         """
@@ -214,7 +222,8 @@ class QwenImage21(ImageOutputMixin, ImageSequenceMixin, PromptMixin, NodeRef):
         spec = resolve_spec(self.spec)
 
         # Input images
-        image_bundle = self.build_image_sequence_bundle(input, preserve_alpha=True)
+        image_bundle = self.build_image_sequence_bundle(
+            input, preserve_alpha=True)
         images = image_bundle.images
         image_metadata = image_bundle.metadata
 
@@ -225,44 +234,9 @@ class QwenImage21(ImageOutputMixin, ImageSequenceMixin, PromptMixin, NodeRef):
         if not prompt:
             raise ValueError('QwenImage21 requires a non-empty prompt.')
 
-        # Model
-        model = spec.get('model') or {}
-        model_id = model.get('id', DEFAULT_QWEN_IMAGE21_MODEL_ID)
-        dtype = resolve_dtype(model.get('dtype', 'bf16'))
-        device = model.get('device', 'cuda')
-        cpu_offload = bool(model.get('cpu_offload', True))
-        vae_tiling = bool(model.get('vae_tiling', False))
-        if 'device_map' in model:
-            raise ValueError('QwenImage21 uses model.device and model.cpu_offload, not model.device_map.')
-        if model.get('checkpoint') is not None:
-            raise ValueError('QwenImage21 uses model.id; model.checkpoint is unsupported.')
-
-        # Params
-        params = resolve_qwen_image_edit_params(
-            spec,
-            default_steps=8 if model_id == QWEN_IMAGE21_TURBO_MODEL_ID else 40,
-        )
-        resolved_params = {'steps': params.steps}
-        for key in ('height', 'width', 'true_cfg_scale'):
-            value = getattr(params, key)
-            if value is not None:
-                resolved_params[key] = value
-
-        # Qwen Image 2.1 options
-        params_spec = spec.get('params') or {}
-        if 'guidance_scale' in params_spec:
-            raise ValueError('QwenImage21 uses params.true_cfg_scale, not guidance_scale.')
-        if params_spec.get('output_resolution') is not None:
-            resolved_params['output_resolution'] = int(params_spec['output_resolution'])
-        if 'use_kv_cache' in params_spec:
-            if not isinstance(params_spec['use_kv_cache'], bool):
-                raise ValueError('QwenImage21 params.use_kv_cache must be a boolean.')
-            resolved_params['use_kv_cache'] = params_spec['use_kv_cache']
-
-        # Validation
-        for key in ('steps', 'height', 'width', 'output_resolution'):
-            if key in resolved_params and resolved_params[key] <= 0:
-                raise ValueError(f'QwenImage21 params.{key} must be > 0.')
+        model = resolve_qwen_image21_model_config(spec)
+        params = resolve_qwen_image21_params(
+            spec, model_id=model.model_id, node_id=self.id)
         if len(images) > 10:
             raise ValueError('QwenImage21 supports at most 10 input images.')
 
@@ -271,16 +245,10 @@ class QwenImage21(ImageOutputMixin, ImageSequenceMixin, PromptMixin, NodeRef):
         gen = qwen_cpu_generator(seed)
 
         # Pipeline
-        pipe = get_qwen_image21_pipe(
-            model_id=model_id,
-            dtype=dtype,
-            device=device,
-            cpu_offload=cpu_offload,
-            vae_tiling=vae_tiling,
-        )
+        pipe = get_qwen_image21_pipe(**asdict(model))
 
         # CUDA stats / timing
-        stats_device = device if is_cuda_device(device) else 'cpu'
+        stats_device = model.device if is_cuda_device(model.device) else 'cpu'
         cuda_prerun(stats_device)
         t0 = time.perf_counter()
 
@@ -289,7 +257,7 @@ class QwenImage21(ImageOutputMixin, ImageSequenceMixin, PromptMixin, NodeRef):
             'prompt': prompt,
             'num_inference_steps': params.steps,
             'generator': gen,
-            **{key: value for key, value in resolved_params.items() if key != 'steps'},
+            **params.inference_kwargs,
         }
         if negative:
             call_kwargs['negative_prompt'] = negative
@@ -305,6 +273,13 @@ class QwenImage21(ImageOutputMixin, ImageSequenceMixin, PromptMixin, NodeRef):
 
         # Save image / memory stats
         img = result.images[0]
+        background_color = params.background_color
+
+        if background_color is not None and img.mode != 'RGB':
+            background = Image.new('RGBA', img.size, (*background_color, 255))
+            background.alpha_composite(img.convert('RGBA'))
+            img = background.convert('RGB')
+
         img_path = save_image(output_dir, node_id=self.id, seed=seed, img=img)
         mem = cuda_mem_stats(stats_device)
 
@@ -315,18 +290,21 @@ class QwenImage21(ImageOutputMixin, ImageSequenceMixin, PromptMixin, NodeRef):
             img_path=img_path,
             seed=seed,
             params={
-                **resolved_params,
+                'steps': params.steps,
+                **params.inference_kwargs,
+                'output': params.output,
+                'background_color': None if background_color is None else list(background_color),
                 'num_input_images': len(images),
                 'input_images': image_metadata,
             },
             dt_s=dt_s,
             cuda_mem=mem,
             model_info={
-                'id': model_id,
-                'device': device,
-                'dtype': dtype_key(dtype),
-                'cpu_offload': cpu_offload,
-                'vae_tiling': vae_tiling,
+                'id': model.model_id,
+                'device': model.device,
+                'dtype': dtype_key(model.dtype),
+                'cpu_offload': model.cpu_offload,
+                'vae_tiling': model.vae_tiling,
                 'pipeline': 'QwenImage21Pipeline',
             },
         )
@@ -349,25 +327,13 @@ class QwenImage21(ImageOutputMixin, ImageSequenceMixin, PromptMixin, NodeRef):
             return
         try:
             spec = resolve_spec(self.spec)
-            model = spec.get('model') or {}
-            model_id = model.get('id', DEFAULT_QWEN_IMAGE21_MODEL_ID)
-            dtype = resolve_dtype(model.get('dtype', 'bf16'))
-            device = model.get('device', 'cuda')
-            cpu_offload = bool(model.get('cpu_offload', True))
-            vae_tiling = bool(model.get('vae_tiling', False))
-
-            obj = evict_qwen_image21_pipe(
-                model_id=model_id,
-                dtype=dtype,
-                device=device,
-                cpu_offload=cpu_offload,
-                vae_tiling=vae_tiling,
-            )
+            model = resolve_qwen_image21_model_config(spec)
+            obj = evict_qwen_image21_pipe(**asdict(model))
             if obj is None:
                 raise RuntimeError(
                     'QwenImage21 cache model not found for eviction: '
-                    f'model_id={model_id!r}, device={device!r}, '
-                    f'cpu_offload={cpu_offload!r}, dtype={dtype!r}'
+                    f'model_id={model.model_id!r}, device={model.device!r}, '
+                    f'cpu_offload={model.cpu_offload!r}, dtype={model.dtype!r}'
                 )
             del obj
         finally:

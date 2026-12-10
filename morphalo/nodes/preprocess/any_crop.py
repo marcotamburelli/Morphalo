@@ -19,6 +19,7 @@ from morphalo.nodes.preprocess.utils import (CropModeSpec, SizeExpr,
                                              parse_crop_mode,
                                              read_shape_cleanup_config,
                                              validate_size_expr)
+from morphalo.nodes.preprocess.utils.crop_border import CropBorder, read_crop_border
 from morphalo.nodes.preprocess.utils.geometry import (
     expand_clip_bbox, expand_clip_bbox_by_size_expr, tight_mask_bbox)
 from morphalo.nodes.preprocess.utils.mask_ops import (cleanup_shape_mask,
@@ -65,7 +66,7 @@ class AnyCropConfig:
         Hugging Face model id for Grounding DINO.
     sam_model : str
         Hugging Face SAM-compatible model id.
-    mode : {'default', 'mask', 'negative-mask'}
+    mode : {'default', 'mask', 'negative-mask', 'border'}
         Output mode.
     crop_mode : CropModeSpec | None
         Crop layout configuration, used only when ``mode == 'default'``.
@@ -82,11 +83,11 @@ class AnyCropConfig:
     save_debug : bool
         Whether to save debug overlays. Reserved for later implementation.
     dilate_radius : int
-        Signed dilation/erosion radius for full-frame mask outputs.
+        Signed dilation/erosion radius for mask and border outputs.
     close_radius : int
-        Morphological closing radius for full-frame mask outputs.
+        Morphological closing radius for mask and border outputs.
     smoothing_radius : int
-        Gaussian smoothing radius for full-frame mask outputs.
+        Gaussian smoothing radius for mask and border outputs.
     """
     device: str
     grounding_dtype: torch.dtype
@@ -105,6 +106,7 @@ class AnyCropConfig:
     close_radius: int
     smoothing_radius: int
     shape_cleanup: dict[str, Any]
+    border: CropBorder | None = None
 
 
 def _read_any_crop_cfg(spec: dict, node_id: str) -> AnyCropConfig:
@@ -141,7 +143,7 @@ def _read_any_crop_cfg(spec: dict, node_id: str) -> AnyCropConfig:
     sam_model = str(model.get('sam_model', 'facebook/sam-vit-large'))
 
     mode = str(params.get('mode', 'default'))
-    if mode not in ('default', 'mask', 'negative-mask'):
+    if mode not in ('default', 'mask', 'negative-mask', 'border'):
         raise ValueError(f"'{node_id}': invalid mode={mode!r}")
 
     if mode == 'default':
@@ -190,6 +192,7 @@ def _read_any_crop_cfg(spec: dict, node_id: str) -> AnyCropConfig:
         grounding_model=grounding_model,
         sam_model=sam_model,
         mode=mode,
+        border=read_crop_border(params, mode=mode, node_id=node_id),
         crop_mode=crop_mode,
         box_threshold=box_threshold,
         text_threshold=text_threshold,
@@ -598,8 +601,7 @@ class AnyCrop(CudaPostRunMixin, PromptMixin, NodeRef):
         coordinates. The RGB channels contain the original image and the alpha
         channel contains the cleaned selected mask.
 
-    For ``mode='mask'`` and ``mode='negative-mask'``, ``crop_mode`` is ignored
-    because mask outputs are always full-frame.
+    The mask and border modes ignore ``crop_mode`` and produce full-frame outputs.
 
     Mask post-processing
     --------------------
@@ -667,7 +669,7 @@ class AnyCrop(CudaPostRunMixin, PromptMixin, NodeRef):
             prompt node into ``prompt:default``.
 
         ``params`` : dict
-            ``mode`` : {'default', 'mask', 'negative-mask'}, optional
+            ``mode`` : {'default', 'mask', 'negative-mask', 'border'}, optional
                 Output type.
 
                 - ``'default'``: write an RGBA crop/cutout.
@@ -677,6 +679,17 @@ class AnyCrop(CudaPostRunMixin, PromptMixin, NodeRef):
                   background is white and the selected region is protected.
 
                 Default: ``'default'``.
+
+                In ``mode='border'``, the full-frame RGB output shows the external
+                contours of the positive region after mask post-processing.
+
+            ``border_color`` : str, optional
+                Contour color as ``'#RRGGBB'``. Default: ``'#FF0000'``.
+
+            ``border_width`` : int, optional
+                Positive line width in pixels. If omitted, use 0.4% of the
+                longer image side, rounded to the nearest pixel, minimum 2.
+                Both border parameters apply only in ``mode='border'``.
 
             ``crop_mode`` : {'trim', 'bbox', 'bbox[w:h]', 'full_frame'}, optional
                 Applies only when ``mode='default'``.
@@ -723,8 +736,7 @@ class AnyCrop(CudaPostRunMixin, PromptMixin, NodeRef):
                 This block defines the canonical shape used by the node, so it
                 is applied in every mode. Output-only mask refinements such as
                 ``close_radius``, ``dilate_radius`` and ``smoothing_radius`` are
-                applied later and only for ``mode='mask'`` or
-                ``mode='negative-mask'``.
+                applied later for mask and border outputs.
 
                 Processing order is fixed: ``fill_holes`` ->
                 ``morph_open_radius`` -> ``min_component_area``.
@@ -761,16 +773,22 @@ class AnyCrop(CudaPostRunMixin, PromptMixin, NodeRef):
                 radius in pixels. Zero disables this step. Applied after closing
                 and before smoothing and any negative-mask inversion.
 
-                Used only for ``mode='mask'`` and ``mode='negative-mask'``.
+                Used for ``mode='mask'``, ``mode='negative-mask'``, and ``mode='border'``.
                 Default: ``0``.
 
             ``close_radius`` : int, optional
-                Morphological closing radius in pixels, used only for full-frame
-                mask outputs. Default: ``0``.
+                Morphological closing radius in pixels, used for full-frame
+                mask and border outputs. Default: ``0``.
 
             ``smoothing_radius`` : int, optional
-                Gaussian smoothing radius in pixels, used only for full-frame mask
-                outputs. Default: ``0``.
+                Gaussian smoothing radius in pixels, used for full-frame mask
+                and border outputs. Default: ``0``.
+
+                In ``mode='border'``, a positive radius applies Gaussian blur
+                to the mask before thresholding at 128 out of 255. This can
+                round corners or remove thin features. If the thresholded mask
+                is empty, the node raises ``ValueError``. The stroke stays
+                antialiased, with its thickness set by ``border_width``.
 
         ``debug`` : dict
             ``save_debug`` : bool, optional
@@ -904,9 +922,9 @@ class AnyCrop(CudaPostRunMixin, PromptMixin, NodeRef):
       be preferable.
     - Mask outputs are always full-frame and aligned to the original input image.
     - In ``mode='default'``, ``crop_mode`` controls the RGBA output layout.
-    - In ``mode='mask'`` and ``mode='negative-mask'``, ``crop_mode`` is ignored.
-    - ``dilate_radius``, ``close_radius`` and ``smoothing_radius`` affect only
-      full-frame mask outputs.
+    - The mask and border modes ignore ``crop_mode``.
+    - ``dilate_radius``, ``close_radius`` and ``smoothing_radius`` affect
+      full-frame mask and border outputs.
     - ``crop_mode='bbox'`` intentionally keeps the original rectangular crop
       background and writes fully opaque alpha. Use ``crop_mode='trim'`` when a
       transparent cutout is desired.
@@ -1165,10 +1183,16 @@ class AnyCrop(CudaPostRunMixin, PromptMixin, NodeRef):
                 smoothing_radius=cfg.smoothing_radius,
             )
 
-            if cfg.mode == 'negative-mask':
-                out_mask_u8 = 255 - out_mask_u8
-
-            Image.fromarray(out_mask_u8, mode='L').save(out_path)
+            if cfg.border is not None:
+                output_image = cfg.border.draw(
+                    rgb=img_rgb,
+                    mask=out_mask_u8
+                )
+            else:
+                if cfg.mode == 'negative-mask':
+                    out_mask_u8 = 255 - out_mask_u8
+                output_image = Image.fromarray(out_mask_u8, mode='L')
+            output_image.save(out_path)
 
             out_x1 = 0
             out_y1 = 0
@@ -1211,6 +1235,7 @@ class AnyCrop(CudaPostRunMixin, PromptMixin, NodeRef):
                 'dilate_radius': cfg.dilate_radius,
                 'close_radius': cfg.close_radius,
                 'smoothing_radius': cfg.smoothing_radius,
+                **(cfg.border.as_params() if cfg.border else {}),
                 'postprocess': cfg.shape_cleanup,
             },
             'detections': {

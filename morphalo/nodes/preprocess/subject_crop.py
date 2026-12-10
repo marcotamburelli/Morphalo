@@ -29,6 +29,7 @@ from morphalo.nodes.preprocess.utils.canny_edge_ops import (
     connect_limb_edge_endpoints, internal_region_labels, neighbors8,
     region_labels_intersecting_mask, region_mask_from_labels,
     thin_binary_edges)
+from morphalo.nodes.preprocess.utils.crop_border import CropBorder, read_crop_border
 from morphalo.nodes.preprocess.utils.crop_debug import (
     CropDebugEdgeOverlay, CropDebugMaskOverlay, CropDebugRegion,
     LimbTopologyDebugImage, write_crop_debug_overlay,
@@ -216,6 +217,7 @@ class Config:
     smoothing_radius: int
     save_debug: bool
     shape_cleanup: dict[str, Any]
+    border: CropBorder | None = None
 
 
 @dataclass(frozen=True)
@@ -3569,7 +3571,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
     )
 
     mode = str(params.get('mode', 'default'))
-    if mode not in ('default', 'mask', 'negative-mask'):
+    if mode not in ('default', 'mask', 'negative-mask', 'border'):
         raise ValueError(f"'{node_id}': invalid mode={mode!r}")
 
     crop_mode = (
@@ -3629,6 +3631,7 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
         segment_model=segment_model,
         pose_landmarker_task=pose_landmarker_task,
         mode=mode,
+        border=read_crop_border(params, mode=mode, node_id=node_id),
         crop_mode=crop_mode,
         target=target,
         parsed_target=parsed_target,
@@ -4909,7 +4912,7 @@ class SubjectCrop(CudaPostRunMixin, NodeRef):
         ``target`` : {'person', 'head', 'hands', 'left-hand', 'right-hand', 'arms', 'left-arm', 'right-arm', 'legs', 'left-leg', 'right-leg', 'feet', 'left-foot', 'right-foot'}, optional
             Region to extract. Default: ``'person'``.
 
-        ``mode`` : {'default', 'mask', 'negative-mask'}, optional
+        ``mode`` : {'default', 'mask', 'negative-mask', 'border'}, optional
             Output type:
 
             - ``'default'``:
@@ -4920,6 +4923,17 @@ class SubjectCrop(CudaPostRunMixin, NodeRef):
               inverted full-frame mask (white = background).
 
             Default: ``'default'``.
+
+            In ``mode='border'``, the full-frame RGB output shows the external
+            contours of the positive region after mask post-processing.
+
+        ``border_color`` : str, optional
+            Contour color as ``'#RRGGBB'``. Default: ``'#FF0000'``.
+
+        ``border_width`` : int, optional
+            Positive line width in pixels. If omitted, use 0.4% of the
+            longer image side, rounded to the nearest pixel, minimum 2.
+            Both border parameters apply only in ``mode='border'``.
 
         ``crop_mode`` : {'bbox', 'bbox[w:h]', 'trim', 'full_frame'}, optional
             Applies only when ``mode='default'`` and controls the spatial
@@ -4987,8 +5001,7 @@ class SubjectCrop(CudaPostRunMixin, NodeRef):
             block defines the canonical shape used by the node, so it is
             applied in every mode. Output-only mask refinements such as
             ``close_radius``, ``dilate_radius`` and ``smoothing_radius`` are
-            applied later and only for ``mode='mask'`` or
-            ``mode='negative-mask'``.
+            applied later for mask and border outputs.
 
             Processing order is fixed: ``fill_holes`` ->
             ``morph_open_radius`` -> ``min_component_area``.
@@ -5065,6 +5078,12 @@ class SubjectCrop(CudaPostRunMixin, NodeRef):
 
         ``smoothing_radius`` : int, optional
             Gaussian smoothing radius in pixels.
+
+            In ``mode='border'``, a positive radius applies Gaussian blur to
+            the mask before thresholding at 128 out of 255. This can round
+            corners or remove thin features. If the thresholded mask is empty,
+            the node raises ``ValueError``. The stroke stays antialiased, with
+            its thickness set by ``border_width``.
 
             Smoothing is applied before optional inversion. In ``mode='mask'``,
             it softens the repaintable selected region. In
@@ -5178,8 +5197,7 @@ class SubjectCrop(CudaPostRunMixin, NodeRef):
     - Mask outputs are always full-frame and aligned to the original image size.
     - In ``mode='default'``, ``crop_mode`` controls whether the output is a
       target-local RGBA cutout, a bbox crop, or a full-frame RGBA canvas.
-    - In ``mode='mask'`` and ``mode='negative-mask'``, ``crop_mode`` is ignored
-      because mask outputs are always full-frame.
+    - The mask and border modes ignore ``crop_mode`` and produce full-frame outputs.
     - ``dilate_radius``, ``close_radius`` and ``smoothing_radius`` are applied
       to the positive target mask before output.
     - Side-specific hand, arm, leg and foot targets always follow image/viewer
@@ -5345,10 +5363,15 @@ class SubjectCrop(CudaPostRunMixin, NodeRef):
                 smoothing_radius=cfg.smoothing_radius,
             )
 
-            if cfg.mode == 'negative-mask':
-                out_mask_u8 = 255 - out_mask_u8
-
-            output_image = Image.fromarray(out_mask_u8, mode='L')
+            if cfg.border is not None:
+                output_image = cfg.border.draw(
+                    rgb=rgb,
+                    mask=out_mask_u8
+                )
+            else:
+                if cfg.mode == 'negative-mask':
+                    out_mask_u8 = 255 - out_mask_u8
+                output_image = Image.fromarray(out_mask_u8, mode='L')
 
         output_image.save(out_path)
 
@@ -5413,6 +5436,7 @@ class SubjectCrop(CudaPostRunMixin, NodeRef):
             'dilate_radius': cfg.dilate_radius,
             'close_radius': cfg.close_radius,
             'smoothing_radius': cfg.smoothing_radius,
+            **(cfg.border.as_params() if cfg.border else {}),
             'postprocess': cfg.shape_cleanup,
         }
 

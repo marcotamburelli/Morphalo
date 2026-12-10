@@ -8,13 +8,11 @@ import torch
 from morphalo.nodes.common.config_resolve import resolve_dtype, resolve_seed
 
 
-# Current Qwen Diffusers pipelines used by Morphalo are run through Accelerate
-# placement rather than ``pipe.to(device)``. ``balanced`` asks Accelerate to
-# distribute pipeline components across available devices while balancing memory
-# pressure, which is what makes these large models practical on domestic
-# hardware with limited VRAM. Other device maps may become viable later, but
-# they should be enabled only after being validated per pipeline.
+# For Qwen nodes that expose model.device_map, only Accelerate's 'balanced'
+# placement is supported. Qwen-Image-2.1 uses device and CPU-offload settings.
 ALLOWED_DEVICE_MAPS = {'balanced'}
+DEFAULT_QWEN_IMAGE21_MODEL_ID = 'Qwen/Qwen-Image-2.1'
+QWEN_IMAGE21_TURBO_MODEL_ID = 'Qwen/Qwen-Image-2.1-Turbo'
 
 
 @dataclass(frozen=True)
@@ -27,6 +25,17 @@ class QwenModelConfig:
     checkpoint: Any
     dtype: torch.dtype
     device_map: str
+
+
+@dataclass(frozen=True)
+class QwenImage21ModelConfig:
+    """Runtime settings that identify a cached Qwen-Image-2.1 pipeline."""
+
+    model_id: str
+    dtype: torch.dtype
+    device: str
+    cpu_offload: bool
+    vae_tiling: bool
 
 
 @dataclass(frozen=True)
@@ -65,6 +74,16 @@ class QwenImageEditPlusParams:
     height: Optional[int]
     width: Optional[int]
     max_images: Optional[int]
+
+
+@dataclass(frozen=True)
+class QwenImage21Params:
+    """Resolved inference and PNG output settings for Qwen-Image-2.1."""
+
+    steps: int
+    inference_kwargs: dict[str, Any]
+    output: str
+    background_color: tuple[int, int, int] | None
 
 
 def _model_section(spec: Any) -> Dict[str, Any]:
@@ -136,6 +155,28 @@ def resolve_qwen_model_config(
     )
 
 
+def resolve_qwen_image21_device(spec: Any) -> str:
+    """Read the execution device without resolving the rest of the model spec."""
+    return (_model_section(spec) or {}).get('device', 'cuda')
+
+
+def resolve_qwen_image21_model_config(spec: Any) -> QwenImage21ModelConfig:
+    """Resolve model settings for Qwen-Image-2.1's device and CPU-offload path."""
+    model = _model_section(spec) or {}
+    if 'device_map' in model:
+        raise ValueError('QwenImage21 uses model.device and model.cpu_offload, not model.device_map.')
+    if model.get('checkpoint') is not None:
+        raise ValueError('QwenImage21 uses model.id; model.checkpoint is unsupported.')
+
+    return QwenImage21ModelConfig(
+        model_id=model.get('id', DEFAULT_QWEN_IMAGE21_MODEL_ID),
+        dtype=resolve_dtype(model.get('dtype', 'bf16')),
+        device=resolve_qwen_image21_device(spec),
+        cpu_offload=bool(model.get('cpu_offload', True)),
+        vae_tiling=bool(model.get('vae_tiling', False)),
+    )
+
+
 def resolve_qwen_image_params(spec: Any) -> QwenImageParams:
     """
     Resolve parameters for ``QwenImage`` while preserving optional kwargs.
@@ -198,6 +239,59 @@ def resolve_qwen_image_edit_plus_params(spec: Any) -> QwenImageEditPlusParams:
         height=_optional_int(params, 'height'),
         width=_optional_int(params, 'width'),
         max_images=max_images,
+    )
+
+
+def resolve_qwen_image21_params(
+    spec: Any,
+    *,
+    model_id: str,
+    node_id: str,
+) -> QwenImage21Params:
+    """Resolve Qwen-Image-2.1 options and keep output settings out of inference kwargs."""
+    edit_params = resolve_qwen_image_edit_params(
+        spec,
+        default_steps=8 if model_id == QWEN_IMAGE21_TURBO_MODEL_ID else 40,
+    )
+    params = _params_section(spec)
+    if 'guidance_scale' in params:
+        raise ValueError('QwenImage21 uses params.true_cfg_scale, not guidance_scale.')
+    if 'use_kv_cache' in params and not isinstance(params['use_kv_cache'], bool):
+        raise ValueError('QwenImage21 params.use_kv_cache must be a boolean.')
+
+    output_resolution = _optional_int(params, 'output_resolution')
+    for key, value in (
+        ('steps', edit_params.steps),
+        ('height', edit_params.height),
+        ('width', edit_params.width),
+        ('output_resolution', output_resolution),
+    ):
+        if value is not None and value <= 0:
+            raise ValueError(f'QwenImage21 params.{key} must be > 0.')
+
+    output = params.get('output', 'rgba')
+    if output not in ('rgba', 'rgb'):
+        raise ValueError("QwenImage21 params.output must be 'rgba' or 'rgb'.")
+    background_color = None
+    if output == 'rgb':
+        from morphalo.nodes.preprocess.utils.color_ops import parse_color
+
+        background_color = parse_color(params.get('background_color', 'black'), node_id=node_id)
+
+    inference_kwargs = {
+        key: value for key, value in (
+            ('height', edit_params.height),
+            ('width', edit_params.width),
+            ('true_cfg_scale', edit_params.true_cfg_scale),
+            ('output_resolution', output_resolution),
+            ('use_kv_cache', params.get('use_kv_cache')),
+        ) if value is not None
+    }
+    return QwenImage21Params(
+        steps=edit_params.steps,
+        inference_kwargs=inference_kwargs,
+        output=output,
+        background_color=background_color,
     )
 
 
