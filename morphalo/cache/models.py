@@ -102,6 +102,7 @@ if TYPE_CHECKING:
     from ultralytics import YOLO as YOLOModel
 
     from morphalo.nodes.sdxl_resolve import ResolvedModelRef
+    from anny import Anny
 
 
 def dtype_key(dtype: torch.dtype) -> str:
@@ -394,6 +395,104 @@ def get_sapiens2_pose_estimator(
         model = Sapiens2ForPoseEstimation.from_pretrained(
             model_id,
             torch_dtype=model_dtype,
+        ).to(device)
+        model.eval()
+        ModelCache.put(mod_key, model)
+
+    return processor, model
+
+
+def get_sapiens2_pointmap_estimator(
+    *,
+    model_id: str,
+    device: str,
+    dtype: torch.dtype,
+) -> Tuple[Any, Any]:
+    """
+    Load or retrieve a cached Sapiens2 pointmap estimation processor/model.
+
+    Sapiens2 pointmap estimation predicts a dense three-dimensional
+    representation of the visible human surface from a single RGB image.
+
+    Each pixel of the resulting pointmap contains three coordinates
+    describing the corresponding surface point in camera space.
+
+    The image processor and the estimation model are cached independently.
+    The processor is shared across execution devices and numerical
+    precisions, while the model is cached according to its checkpoint,
+    execution device and effective floating-point precision.
+
+    Parameters
+    ----------
+    model_id : str
+        Hugging Face model identifier or local checkpoint directory
+        containing a Sapiens2 pointmap estimation model.
+
+        For example, ``'facebook/sapiens2-pointmap-0.4b'``.
+
+    device : str
+        Execution device on which the estimation model is loaded,
+        such as ``'cpu'``, ``'cuda'`` or ``'cuda:0'``.
+
+    dtype : torch.dtype
+        Requested floating-point precision for model inference.
+        Non-CUDA devices use ``torch.float32`` regardless of the
+        requested precision.
+
+    Returns
+    -------
+    processor : AutoImageProcessor
+        Image processor associated with the selected checkpoint,
+        responsible for input preprocessing and pointmap post-processing.
+
+    model : Sapiens2ForPointmapEstimation
+        Cached pointmap estimation model initialized in evaluation mode
+        on the requested device.
+
+    Notes
+    -----
+    This function is responsible exclusively for loading and caching
+    the processor and model.
+
+    Image preprocessing, inference, pointmap post-processing, foreground
+    masking and geometric alignment remain the responsibility of the
+    caller.
+
+    The processor's ``post_process_pointmap_estimation`` method can be
+    used to remove preprocessing padding, restore the original image
+    resolution and apply the predicted metric scale when available.
+    """
+    from transformers import AutoImageProcessor, Sapiens2ForPointmapEstimation
+
+    model_dtype = dtype if str(device).lower().startswith(
+        'cuda'
+    ) else torch.float32
+
+    proc_key = CacheKey(
+        kind='sapiens2_pointmap_processor',
+        ref=model_id,
+        device='cpu',
+        dtype='na',
+    )
+    mod_key = CacheKey(
+        kind='sapiens2_pointmap_model',
+        ref=model_id,
+        device=device,
+        dtype=dtype_key(model_dtype),
+    )
+
+    processor = ModelCache.get(proc_key)
+    if processor is None:
+        processor = ModelCache.put(
+            proc_key,
+            AutoImageProcessor.from_pretrained(model_id),
+        )
+
+    model = ModelCache.get(mod_key)
+    if model is None:
+        model = Sapiens2ForPointmapEstimation.from_pretrained(
+            model_id,
+            dtype=model_dtype,
         ).to(device)
         model.eval()
         ModelCache.put(mod_key, model)
@@ -1668,3 +1767,36 @@ def get_grounding_dino(
     model.eval()
 
     return ModelCache.put(key, (processor, model))
+
+
+def get_anny_model(
+    *,
+    device: str = 'cpu',
+    dtype: torch.dtype = torch.float32,
+) -> Anny:
+    """
+    TODO
+    """
+    import anny
+
+    key = CacheKey(
+        kind='anny_model',
+        ref='anny',
+        device=device,
+        dtype=dtype_key(dtype),
+    )
+
+    model: anny.Anny = ModelCache.get(key)
+
+    if model is None:
+        model = anny.Anny(
+            rig='anny',
+            topology='anny',
+            phenotypes='all',
+            local_changes='default',
+            pose_parameterization='local-bone',
+        ).to(device=device, dtype=dtype).eval()
+
+        ModelCache.put(key, model)
+
+    return model

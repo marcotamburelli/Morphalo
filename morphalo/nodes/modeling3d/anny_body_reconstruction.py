@@ -1,0 +1,378 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+
+import numpy as np
+import torch
+from PIL import Image
+
+from morphalo.cache.models import get_anny_model, get_mediapipe_pose_landmarker, get_yolo
+from morphalo.core.cuda_mem import CudaPostRunMixin
+from morphalo.core.paths import make_node_output_path
+from morphalo.dag import NodeRef
+from morphalo.nodes.common.config_resolve import (SpecInput, resolve_dtype,
+                                                  resolve_spec)
+from morphalo.nodes.common.device import is_cuda_device
+from morphalo.nodes.common.io import load_init_image, write_json_sidecar
+from morphalo.nodes.modeling3d.utils.anny_body_fitting import estimate_initial_pose
+from morphalo.nodes.modeling3d.utils.anny_model import Modifiers
+from morphalo.nodes.preprocess.utils.geometry import expand_clip_bbox
+from morphalo.nodes.sdxl_resolve import resolve_image_paths
+from morphalo.nodes.vision.human import (PoseLandmarksResult,
+                                         mp_pose_landmarks_full,
+                                         person_bboxes_xyxy,
+                                         select_person_bbox_xyxy)
+
+
+@dataclass
+class Config:
+    device: str
+    dtype: torch.dtype
+    segment_model: str
+    point_map_model: str
+    pose_landmarker_task: str
+    yolo_model: Optional[str]
+    yolo_confidence: float
+    yolo_expansion: float
+    outputs: list[OutputParams]
+
+
+@dataclass
+class OutputParams:
+    channel: Literal['anthropometry', 'pose', 'camera']
+    changes: Optional[dict[str, Modifiers]] = None
+
+
+def _read_output(o: dict | str, node_id: str) -> OutputParams:
+    changes = None
+
+    if isinstance(o, str):
+        channel = o
+    elif isinstance(o, dict):
+        channel = o.get('channel')
+        changes = o.get('changes')
+    else:
+        raise ValueError(
+            f"'{node_id}': each entry in 'params.outputs' "
+            f"must be a string or a dictionary, got {type(o).__name__}."
+        )
+
+    if channel not in ('anthropometry', 'pose', 'camera'):
+        raise ValueError(
+            f"'{node_id}': invalid output channel {channel!r}. "
+            "Expected 'anthropometry', 'pose' or 'camera'."
+        )
+
+    return OutputParams(
+        channel=channel,
+        changes=changes,
+    )
+
+
+def _read_cfg(spec: dict, node_id: str) -> Config:
+    model = spec.get('model', {})
+    params = spec.get('params', {})
+
+    # Model
+    device = str(model.get('device', 'cuda'))
+    dtype = resolve_dtype(str(model.get('dtype', 'bfloat16')))
+
+    segment_model = str(
+        model.get('segment_model', 'facebook/sapiens2-seg-0.4b')
+    )
+    point_map_model = str(
+        model.get('point_map_model', 'facebook/sapiens2-pointmap-0.4b')
+    )
+
+    pose_landmarker_task = model.get('pose_landmarker_task')
+
+    if not pose_landmarker_task:
+        raise ValueError(
+            f"'{node_id}': 'model.pose_landmarker_task' is required")
+
+    pose_landmarker_task = str(pose_landmarker_task)
+
+    yolo_model_raw = model.get('yolo_model', 'yolov8n.pt')
+    yolo_model = None if yolo_model_raw is None else str(yolo_model_raw)
+
+    # Params
+    yolo_confidence = float(params.get('yolo_confidence', 0.35))
+    yolo_expansion = float(params.get('yolo_expansion', 0.35))
+
+    # Outputs
+    outputs_raw = params.get('outputs')
+
+    if not isinstance(outputs_raw, list) or not outputs_raw:
+        raise ValueError(
+            f"'{node_id}': 'params.outputs' must be a non-empty list."
+        )
+
+    outputs = [
+        _read_output(o, node_id=node_id) for o in outputs_raw
+    ]
+
+    channels = [o.channel for o in outputs]
+
+    if len(channels) != len(set(channels)):
+        raise ValueError(
+            f"'{node_id}': duplicate output channels are not allowed."
+        )
+
+    return Config(
+        device=device,
+        dtype=dtype,
+        segment_model=segment_model,
+        point_map_model=point_map_model,
+        pose_landmarker_task=pose_landmarker_task,
+        yolo_model=yolo_model,
+        yolo_confidence=yolo_confidence,
+        yolo_expansion=yolo_expansion,
+        outputs=outputs,
+    )
+
+
+def _extract_subject_landmarks(
+    img_rgb: np.ndarray,
+    *,
+    cfg: Config,
+    node_id: str,
+) -> tuple[tuple[int, int, int, int], np.ndarray, PoseLandmarksResult]:
+    """
+    Locate the primary human subject and extract skeletal pose landmarks.
+
+    When YOLO detection is enabled, the largest detected person bounding
+    box is expanded by a configurable margin and clipped to the original
+    image boundaries.
+
+    The resulting region is used as the input for MediaPipe Pose,
+    increasing the relative resolution of the subject and reducing
+    interference from surrounding image content.
+
+    When YOLO detection is disabled, the entire image is used as the
+    subject search region.
+
+    Parameters
+    ----------
+    img_rgb : np.ndarray
+        Original RGB image with shape (H, W, 3) and dtype uint8.
+    cfg : Config
+        Node configuration defining the YOLO checkpoint, detection
+        confidence, bounding box expansion, MediaPipe pose landmarker
+        task and execution device.
+    node_id : str
+        Node identifier used for diagnostic and error messages.
+
+    Returns
+    -------
+    bbox : tuple of int
+        Expanded subject bounding box in original image coordinates,
+        expressed as (x1, y1, x2, y2), with exclusive upper bounds.
+    crop_rgb : np.ndarray
+        Contiguous RGB image containing the selected subject region.
+        The same crop can be reused for semantic segmentation and
+        pointmap estimation to preserve spatial correspondence between
+        the different observations.
+    landmarks : PoseLandmarksResult
+        MediaPipe skeletal landmarks, including image-space coordinates,
+        relative depth, world-space coordinates, visibility, presence
+        and landmark validity information.
+
+        Image-space coordinates are expressed relative to the extracted
+        crop. World-space coordinates retain their original MediaPipe
+        reference system.
+
+    Notes
+    -----
+    All subsequent image-space observations should use the same crop
+    coordinate system during fitting.
+
+    To recover original image coordinates, add the bounding box origin
+    (x1, y1) to the valid image-space landmark coordinates.
+
+    Relative depth and world-space coordinates must not receive the
+    bounding box translation.
+
+    The bounding box is retained to allow subsequent camera parameters
+    and projected geometry to be expressed in the original image frame.
+    """
+    import cv2
+
+    h, w = img_rgb.shape[:2]
+
+    # Resolve the subject search region.
+    if cfg.yolo_model is None:
+        bbox = (0, 0, w, h)
+    else:
+        yolo = get_yolo(
+            model_name=cfg.yolo_model,
+            device=cfg.device,
+        )
+
+        # Ultralytics expects NumPy images in BGR order.
+        img_bgr = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2BGR)
+
+        result = yolo.predict(
+            img_bgr,
+            classes=[0],
+            conf=cfg.yolo_confidence,
+            device=cfg.device,
+            verbose=False,
+        )[0]
+
+        person_boxes = person_bboxes_xyxy(result, node_id)
+
+        x1, y1, x2, y2 = select_person_bbox_xyxy(
+            person_boxes,
+            pose_xy=None,
+        )
+
+        bbox = expand_clip_bbox(
+            x1,
+            y1,
+            x2,
+            y2,
+            w,
+            h,
+            cfg.yolo_expansion,
+        )
+
+    # Extract the common region used by all observation models.
+    x1, y1, x2, y2 = bbox
+
+    crop_rgb = np.ascontiguousarray(
+        img_rgb[y1:y2, x1:x2, :]
+    )
+
+    # Estimate skeletal landmarks in crop-local coordinates.
+    pose_landmarker = get_mediapipe_pose_landmarker(
+        model_asset_path=cfg.pose_landmarker_task,
+        device=cfg.device,
+    )
+
+    landmarks = mp_pose_landmarks_full(
+        crop_rgb,
+        pose_landmarker,
+        min_visibility=0.35,
+        min_presence=0.35,
+    )
+
+    return bbox, crop_rgb, landmarks
+
+
+@dataclass
+class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
+    """
+    """
+
+    path: Union[str, Path, List[Union[str, Path]]] = None
+    spec: SpecInput = field(default_factory=dict)
+
+    @property
+    def uses_cuda(self) -> bool:
+        spec = resolve_spec(self.spec)
+        return is_cuda_device(spec.get('model', {}).get('device', 'cuda'))
+
+    def run(self, output_dir, input: Optional[Dict[str, Dict]] = None) -> Dict[str, Any]:
+        # Local imports to avoid hard dependency if node unused
+        import cv2
+
+        spec = resolve_spec(self.spec)
+
+        node_id = self.id
+        cfg = _read_cfg(spec, node_id=node_id)
+
+        paths = resolve_image_paths(
+            node_id=self.id,
+            path=self.path,
+            input=input
+        )
+
+        if len(paths) > 1:
+            for o in cfg.outputs:
+                if o.channel != 'anthropometry':
+                    raise ValueError(
+                        f"'{node_id}': only 'anthropometry' channel allows multi image input."
+                    )
+
+        out_path = make_node_output_path(
+            out_dir=Path(output_dir),
+            node_id=self.id,
+            ext='pt',
+        )
+
+        # Generate the neutral morphology once and retain the skeletal
+        # reference required for subsequent forward kinematics.
+        anny_model = get_anny_model(
+            device=cfg.device,
+            dtype=torch.float32,
+        )
+
+        with torch.no_grad():
+            neutral = anny_model()
+
+            rest_bone_poses = neutral['rest_bone_poses']
+
+            neutral_bone_poses = (
+                neutral['bone_poses'][0]
+                .cpu()
+                .numpy()
+            )
+
+            del neutral
+
+        for path in paths:
+            image = load_init_image(
+                path,
+                apply_exif_orientation=True,
+            )
+
+            img_rgb = np.asarray(image)
+
+            bbox, crop_rgb, landmarks = _extract_subject_landmarks(
+                img_rgb,
+                cfg=cfg,
+                node_id=node_id,
+            )
+
+            # Preliminary pose fitting using landmark and neutral bone pose
+            initial_pose = estimate_initial_pose(
+                model=anny_model,
+                landmarks=landmarks,
+                neutral_bone_poses=neutral_bone_poses,
+            )
+
+            # output = anny_model(
+            #     pose_parameters=initial_pose.to_pose_parameters(anny_model),
+            # )
+
+            # vertices = output['vertices']
+
+        # TODO
+        # for each image:
+        #   calculate landmarks -> apply a raw pose to neutral mannequin calculating rotation of each articular chain --- DONE
+        #   calculate both point map and subject binary mask -> use those artifact to start the pose fitting -> calculate anthorpometric, pose and camera parameters
+        #   in case of antropometric channel only (the only case allowing multiple images) calculate average of antropometric parameters
+        #   apply for each channel defines changes
+
+        # TODO save the produced artifact
+
+        out = {
+            'ok': True,
+            'node': self.op,
+            'id': node_id,
+            'model': {
+                'device': cfg.device,
+            },
+        }
+
+        if len(paths) > 1:
+            out['images'] = [str(p) for p in paths]
+        else:
+            out['image'] = str(paths[0])
+
+        meta_path = write_json_sidecar(out_path, out)
+        out['metadata'] = str(meta_path)
+
+        return out
