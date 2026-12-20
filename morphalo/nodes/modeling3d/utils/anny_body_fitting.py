@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from morphalo.nodes.modeling3d.utils.anny_model import AnnyPose
+from morphalo.nodes.modeling3d.utils.anny_model import AnnyAnthropometry, AnnyCamera, AnnyPose
+import torch
+from scipy.optimize import least_squares
 
 if TYPE_CHECKING:
     from anny import Anny
@@ -21,6 +23,883 @@ def _unit(v: np.ndarray) -> np.ndarray:
         raise ValueError('Missing or degenerate anatomical direction.')
 
     return v / length
+
+
+# Keep the same order for the observed lengths and calibration columns.
+_SKELETON_CHANGES = (
+    'measure-shoulder-dist-incr',
+    'hip-scale-horiz-incr',
+    'torso-scale-vert-incr',
+    'measure-upperarm-length-incr',
+    'measure-lowerarm-length-incr',
+    'measure-upperleg-height-incr',
+    'measure-lowerleg-height-incr',
+)
+
+
+def _lengths(joints: np.ndarray) -> np.ndarray:
+    """Measure paired joints ordered as shoulders, elbows, wrists, hips, knees, ankles."""
+    shoulders, elbows, wrists, hips, knees, ankles = joints.reshape(6, 2, 3)
+
+    return np.array([
+        np.linalg.norm(shoulders[0] - shoulders[1]),
+        np.linalg.norm(hips[0] - hips[1]),
+        np.linalg.norm(shoulders.mean(0) - hips.mean(0)),
+        *np.linalg.norm(shoulders - elbows, axis=1),
+        *np.linalg.norm(elbows - wrists, axis=1),
+        *np.linalg.norm(hips - knees, axis=1),
+        *np.linalg.norm(knees - ankles, axis=1),
+    ])
+
+
+@torch.no_grad()
+def calibrate_raw_skeleton(model: Anny) -> np.ndarray:
+    """
+    Calibrate the skeletal response of Anny to local morphological changes.
+
+    This function experimentally determines how selected anthropometric
+    modifiers affect the skeletal dimensions of the neutral Anny model.
+
+    Anny exposes dimensionless morphological coefficients rather than
+    physical measurements. Consequently, the numerical value required
+    to obtain a particular anatomical length cannot be directly inferred
+    from the coefficient name or its permitted range.
+
+    For example, increasing an upper arm length modifier by 0.5 does not
+    necessarily increase the corresponding anatomical length by 50 percent.
+    Furthermore, positive and negative deformations may have different
+    amplitudes, and a single modifier may affect multiple skeletal
+    measurements simultaneously.
+
+    To characterize these relationships, the function generates a batch
+    of neutral body configurations in which each selected modifier is
+    independently evaluated at both extremes of its permitted range,
+    while all remaining modifiers retain their default values.
+
+    The resulting skeletal measurements are collected into a calibration
+    matrix that can subsequently be used to approximate the relationship
+    between morphological coefficients and anatomical dimensions without
+    repeatedly evaluating the Anny model during preliminary fitting.
+
+    Parameters
+    ----------
+    model : Anny
+        An initialized Anny model providing the standard skeletal rig
+        and supporting all local morphological modifiers listed in
+        ``_SKELETON_CHANGES``.
+
+        The model configuration, topology, rig and morphological defaults
+        must remain consistent with those used during subsequent skeletal
+        reconstruction.
+
+    Returns
+    -------
+    np.ndarray
+        Calibration matrix with dtype float64 and shape
+        ``(2 * N + 1, 11)``, where ``N`` is the number of morphological
+        modifiers defined in ``_SKELETON_CHANGES``.
+
+        With the current seven modifiers, the resulting matrix has shape
+        ``(15, 11)``.
+
+        Each row represents the anatomical measurements obtained from
+        a particular morphological configuration.
+
+        Row organization:
+
+        - Row 0: neutral morphology, with all local modifiers set to zero.
+        - Rows 1 through N: individual modifiers set to +1.
+        - Rows N+1 through 2*N: individual modifiers set to -1.
+
+        Within each group, modifier ordering follows
+        ``_SKELETON_CHANGES``.
+
+        Each column represents one Euclidean distance measured between
+        skeletal joint positions, expressed in the model's native
+        spatial units.
+
+        Column organization:
+
+        - 0: shoulder width.
+        - 1: hip width.
+        - 2: distance between shoulder and hip midpoints.
+        - 3: left upper arm length.
+        - 4: right upper arm length.
+        - 5: left forearm length.
+        - 6: right forearm length.
+        - 7: left thigh length.
+        - 8: right thigh length.
+        - 9: left lower leg length.
+        - 10: right lower leg length.
+
+        Bilateral measurements are retained separately, even when the
+        corresponding morphological modifier affects both sides of the
+        body simultaneously. This allows subsequent fitting to account
+        for differences in landmark availability and confidence between
+        the anatomical sides.
+
+    Notes
+    -----
+    Let F(a) represent the function mapping a vector of N morphological
+    coefficients to the corresponding vector of skeletal measurements.
+
+    The calibration procedure evaluates this function at the following
+    configurations::
+
+        F(0)
+        F(+e_1), F(+e_2), ..., F(+e_N)
+        F(-e_1), F(-e_2), ..., F(-e_N)
+
+    where e_i is the i-th canonical basis vector of the morphological
+    parameter space.
+
+    The neutral configuration provides the reference measurements.
+    The positive and negative configurations provide independent
+    estimates of the skeletal deformation produced by each modifier
+    in either direction.
+
+    These measurements support a piecewise-linear approximation of
+    the skeletal response around the neutral morphology.
+
+    Given a coefficient vector a, the skeletal measurements can be
+    approximated as::
+
+        F(a) ~ F(0)
+               + sum(max(a_i, 0) * (F(+e_i) - F(0)))
+               + sum(max(-a_i, 0) * (F(-e_i) - F(0)))
+
+    This approximation assumes that the individual morphological
+    contributions are approximately additive. It accounts for the
+    influence of individual modifiers on multiple skeletal dimensions,
+    but does not explicitly model nonlinear interactions between
+    simultaneously applied modifiers.
+
+    The calibration is intended exclusively for preliminary skeletal
+    initialization. The resulting anthropometric coefficients are
+    subsequently evaluated through the actual Anny model before pose
+    estimation and geometric refinement.
+
+    Calibration depends exclusively on the model configuration and
+    selected modifiers. It is independent of the source image, detected
+    landmarks and subject pose. Consequently, it should be performed
+    once before processing a collection of input images.
+
+    Gradient tracking is disabled because calibration produces constant
+    reference measurements for the subsequent numerical optimization.
+
+    See Also
+    --------
+    _lengths : Compute anatomical measurements from skeletal joint positions.
+    prepare_raw_skeleton : Estimate preliminary anthropometric coefficients
+        using observed landmarks and the calibration matrix.
+    estimate_initial_pose : Estimate skeletal rotations after adapting
+        the neutral body proportions.
+
+    Examples
+    --------
+    Generate the calibration matrix for an initialized Anny model.
+
+    >>> calibration = calibrate_raw_skeleton(model)
+    >>> calibration.shape
+    (15, 11)
+
+    Retrieve the neutral skeletal measurements.
+
+    >>> neutral_lengths = calibration[0]
+
+    Inspect the effect of the upper arm length modifier on the left
+    upper arm.
+
+    >>> i = _SKELETON_CHANGES.index('measure-upperarm-length-incr')
+    >>> n = len(_SKELETON_CHANGES)
+    >>> neutral_length = calibration[0, 3]
+    >>> maximum_length = calibration[1 + i, 3]
+    >>> minimum_length = calibration[1 + n + i, 3]
+    """
+
+    # Select the bones whose origins correspond to the anatomical
+    # joints used for preliminary anthropometric measurements.
+    #
+    # Anny represents each long limb segment using multiple bones.
+    # Selecting the first bone of each segment allows us to measure
+    # the complete anatomical length between consecutive joint origins,
+    # independently of the intermediate bones used by the rig.
+    names = (
+        'upperarm01',
+        'lowerarm01',
+        'wrist',
+        'upperleg01',
+        'lowerleg01',
+        'foot',
+    )
+
+    # Resolve bone indices dynamically from the model's skeletal rig.
+    #
+    # Interleave anatomical left and right sides so that the resulting
+    # joint ordering matches the convention expected by _lengths():
+    #
+    #   shoulders, elbows, wrists, hips, knees, ankles
+    #
+    # Each anatomical joint contributes two positions, one per side,
+    # resulting in twelve selected skeletal joints.
+    indices = [
+        model.bone_labels.index(f'{name}.{side}')
+        for name in names for side in ('L', 'R')
+    ]
+
+    n = len(_SKELETON_CHANGES)
+
+    # Construct the canonical basis of the morphological parameter
+    # space. Each row of the identity matrix represents a configuration
+    # in which exactly one modifier is set to +1 while all remaining
+    # modifiers are zero.
+    #
+    # For N modifiers, the resulting tensor has shape (N, N).
+    eye = torch.eye(n, dtype=model.dtype, device=model.device)
+
+    # Build all calibration configurations in a single batch:
+    #
+    #   - One zero vector representing the neutral morphology.
+    #   - N positive basis vectors representing maximum positive changes.
+    #   - N negative basis vectors representing maximum negative changes.
+    #
+    # Both directions must be evaluated independently because Anny's
+    # positive and negative blend shapes may produce asymmetric
+    # anatomical deformations.
+    #
+    # Each row represents a complete morphological configuration.
+    # Each column represents a particular morphological modifier.
+    #
+    # Shape: (2 * N + 1, N), currently (15, 7).
+    probes = torch.cat((torch.zeros_like(eye[:1]), eye, -eye))
+
+    # Convert the calibration matrix into Anny's named and batched
+    # local-change parameter representation.
+    #
+    # Each dictionary entry contains the values of one modifier across
+    # all calibration configurations. Anny interprets the leading
+    # dimension of each tensor as the batch dimension.
+    changes = {
+        name: probes[:, i]
+        for i, name in enumerate(_SKELETON_CHANGES)
+    }
+
+    # Evaluate all morphological configurations in a single forward pass.
+    #
+    # No explicit phenotype or pose parameters are supplied. Therefore,
+    # global phenotypes retain their default values and every generated
+    # skeleton remains in its rest pose.
+    #
+    # The complete forward pass also generates mesh vertices, but only
+    # the skeletal transformation matrices are required for calibration.
+    #
+    # Shape: (2 * N + 1, bone_count, 4, 4).
+    poses = model(local_changes_kwargs=changes)['bone_poses']
+
+    # Extract the global origin of each selected bone from its
+    # homogeneous transformation matrix.
+    #
+    # A homogeneous skeletal transformation contains the bone's
+    # orientation in its upper-left 3x3 block and the position of its
+    # origin in the first three elements of its final column.
+    #
+    # The following indexing selects:
+    #
+    #   :        All calibration configurations.
+    #   indices  The twelve anatomical joints selected above.
+    #   :3       The X, Y and Z coordinate rows.
+    #   3        The translation column.
+    #
+    # Transfer the resulting coordinates to the CPU and convert them
+    # to float64 for subsequent NumPy and SciPy computations.
+    #
+    # Shape: (2 * N + 1, 12, 3).
+    heads = poses[:, indices, :3, 3].cpu().double().numpy()
+
+    # Compute the eleven anatomical measurements for every generated
+    # skeleton, including measurements outside the anatomical region
+    # directly associated with the active modifier.
+    #
+    # This preserves secondary effects, such as a shoulder width
+    # modifier also changing the distance between the shoulder and
+    # hip midpoints.
+    #
+    # Stack the measurement vectors into the final calibration matrix.
+    #
+    # Shape: (2 * N + 1, 11), currently (15, 11).
+    return np.stack([_lengths(row) for row in heads])
+
+
+def prepare_raw_skeleton(
+    landmarks: PoseLandmarksResult,
+    calibration: np.ndarray,
+) -> tuple[AnnyAnthropometry, float]:
+    """
+    Estimate preliminary body proportions from MediaPipe skeletal landmarks.
+
+    This function estimates a subset of Anny's local morphological
+    coefficients by comparing anatomical measurements extracted from
+    MediaPipe world-space landmarks with the skeletal measurements
+    produced by the calibrated Anny model.
+
+    The objective is to generate an initial body morphology whose skeletal
+    proportions approximately match those of the observed subject before
+    estimating joint rotations and performing subsequent geometric fitting.
+
+    MediaPipe landmarks and Anny skeletal joints do not necessarily
+    represent identical anatomical locations. Moreover, MediaPipe's
+    estimated world coordinates may contain inaccuracies in both absolute
+    scale and individual joint positions.
+
+    Consequently, the fitting procedure operates primarily on relative
+    skeletal proportions, accounts for landmark confidence and introduces
+    a regularization term to discourage excessive morphological changes.
+
+    The optimization uses a piecewise-linear approximation of Anny's
+    skeletal response obtained from a previously computed calibration
+    matrix. This avoids repeated evaluation of the complete Anny model
+    during preliminary anthropometric estimation.
+
+    Parameters
+    ----------
+    landmarks : PoseLandmarksResult
+        MediaPipe pose observations containing three-dimensional
+        world-space landmark coordinates, visibility scores, presence
+        scores and landmark validity flags.
+
+        The following anatomical landmarks are used:
+
+        - 11, 12: left and right shoulders.
+        - 13, 14: left and right elbows.
+        - 15, 16: left and right wrists.
+        - 23, 24: left and right hips.
+        - 25, 26: left and right knees.
+        - 27, 28: left and right ankles.
+
+        Both shoulders and both hips must be available because they
+        provide the anatomical reference frame required by the subsequent
+        pose estimation procedure.
+
+        Missing or unreliable limb landmarks are excluded from the
+        corresponding measurements. When only one side of a bilateral
+        anatomical region is available, the remaining side can still
+        contribute to the estimation of the shared morphological
+        coefficient.
+
+    calibration : np.ndarray
+        Skeletal calibration matrix produced by
+        ``calibrate_raw_skeleton`` for the same Anny model configuration.
+
+        The expected shape is ``(2 * N + 1, 11)``, where ``N`` is the
+        number of morphological modifiers defined in
+        ``_SKELETON_CHANGES``.
+
+        The first row contains the neutral skeletal measurements.
+        The following N rows contain measurements obtained by activating
+        each modifier individually at +1. The final N rows contain the
+        corresponding measurements at -1.
+
+        Measurement ordering must match the ordering produced by
+        ``_lengths``.
+
+    Returns
+    -------
+    anthropometry : AnnyAnthropometry
+        Preliminary anthropometric configuration containing the estimated
+        local morphological coefficients.
+
+        The current implementation estimates seven signed coefficients
+        controlling the following anatomical characteristics:
+
+        - Shoulder width.
+        - Hip width.
+        - Torso length.
+        - Upper arm length.
+        - Forearm length.
+        - Thigh length.
+        - Lower leg length.
+
+        Each coefficient is constrained to the interval [-1, 1].
+
+        Global phenotypes and all remaining local morphological
+        coefficients retain their model defaults.
+
+        The resulting anthropometric configuration should be evaluated
+        through the Anny model to reconstruct the corresponding unposed
+        skeleton before estimating local joint rotations.
+
+    anny_to_mp_scale : float
+        Estimated MediaPipe units per Anny unit for camera initialization.
+        This conversion is specific to the current view.
+
+    Raises
+    ------
+    ValueError
+        If either shoulder or hip is missing, if the shoulder width,
+        hip width or torso length is geometrically degenerate, or if
+        no reliable skeletal measurements are available.
+
+    RuntimeError
+        If the numerical least-squares optimizer fails to converge
+        successfully.
+
+    Notes
+    -----
+    Anatomical measurements
+    ~~~~~~~~~~~~~~~~~~~~~~~~
+    Eleven Euclidean distances are extracted from twelve MediaPipe
+    world-space landmarks.
+
+    Shoulder width and hip width are measured between the corresponding
+    left and right joint positions.
+
+    Torso length is approximated by the straight-line distance between
+    the shoulder midpoint and the hip midpoint. This measurement is
+    retained even when the subject's torso is flexed or curved.
+
+    Consequently, the preliminary morphology may underestimate the
+    anatomical torso length in strongly flexed poses. Subsequent
+    geometric fitting is expected to refine both torso morphology
+    and spinal articulation.
+
+    Limb lengths are measured independently for the left and right
+    anatomical sides, although the corresponding Anny modifiers are
+    shared bilaterally.
+
+    Measurement confidence
+    ~~~~~~~~~~~~~~~~~~~~~~
+    The confidence of each landmark is estimated as the product of its
+    visibility and presence scores.
+
+    The confidence assigned to an anatomical measurement is the minimum
+    confidence of the landmarks required to compute it.
+
+    Bilateral measurement weights are normalized whenever their combined
+    confidence exceeds one. This prevents anatomical regions represented
+    by two independent measurements from automatically receiving twice
+    the influence of regions represented by a single measurement.
+
+    Invalid, non-finite or geometrically degenerate measurements are
+    excluded from the optimization.
+
+    Scale normalization
+    ~~~~~~~~~~~~~~~~~~~
+    Let O_j be an observed anatomical measurement and N_j the corresponding
+    measurement of the neutral Anny skeleton.
+
+    The initial relative measurement is defined as::
+
+        r_j = O_j / N_j
+
+    A common scale factor is estimated from the weighted average of all
+    reliable relative measurements::
+
+        s = sum(w_j * r_j) / sum(w_j)
+
+    The normalized target measurements are then defined as::
+
+        t_j = r_j / s
+
+    This removes the initial global size difference between the observed
+    skeleton and the neutral Anny skeleton while retaining differences
+    in relative anatomical proportions.
+
+    A further scalar correction is optimized jointly with the morphological
+    coefficients to accommodate changes in the overall skeletal dimensions
+    introduced by the estimated morphology.
+
+    Neither scale factor is intended to recover the subject's physical
+    height or distance from the camera.
+
+    Morphological approximation
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    For each morphological modifier, the calibration matrix provides
+    independent measurements of its positive and negative effects.
+
+    These measurements are converted into relative deviations from
+    the neutral skeleton::
+
+        P_ij = C_positive_ij / N_j - 1
+        Q_ij = C_negative_ij / N_j - 1
+
+    Given a vector of morphological coefficients a, the predicted
+    relative skeletal measurements are approximated as::
+
+        F_j(a) = 1
+                 + sum(max(a_i, 0) * P_ij)
+                 + sum(max(-a_i, 0) * Q_ij)
+
+    This formulation preserves the potentially asymmetric response of
+    positive and negative morphological changes and accounts for the
+    influence of each modifier on multiple anatomical measurements.
+
+    The approximation assumes that individual morphological contributions
+    are approximately additive. Nonlinear interactions between modifiers
+    are left to subsequent geometric refinement using the actual Anny
+    model.
+
+    Optimization
+    ~~~~~~~~~~~~
+    The morphological coefficients and a common scale correction c
+    are estimated by minimizing a regularized weighted least-squares
+    objective::
+
+        E(a, c) = sum(w_j * (F_j(a) - c * t_j)^2)
+                  + lambda^2 * sum(a_i^2)
+
+    where lambda is currently set to 0.05.
+
+    The first term measures the discrepancy between predicted and
+    observed skeletal proportions.
+
+    The second term penalizes deviations from the neutral morphology,
+    reducing the tendency to introduce extreme anatomical changes in
+    response to inaccurate or incomplete landmark observations.
+
+    Optimization starts from the neutral configuration, with all
+    morphological coefficients set to zero and the scale correction
+    initialized to one.
+
+    This procedure provides an initial approximation for subsequent
+    pose estimation and surface-based fitting. MediaPipe measurements
+    are not intended to permanently constrain the final morphology.
+
+    See Also
+    --------
+    calibrate_raw_skeleton : Measure the skeletal response of Anny's
+        morphological modifiers.
+    _lengths : Compute anatomical measurements from joint positions.
+    estimate_initial_pose : Estimate local skeletal rotations using
+        the reconstructed preliminary morphology.
+    AnnyAnthropometry : Persistent representation of morphological
+        coefficients.
+
+    Examples
+    --------
+    Calibrate the Anny model and estimate an initial morphology from
+    previously extracted MediaPipe landmarks.
+
+    >>> calibration = calibrate_raw_skeleton(model)
+    >>> anthropometry, scale = prepare_raw_skeleton(landmarks, calibration)
+
+    Generate the corresponding unposed skeleton and estimate its
+    preliminary articulation.
+
+    >>> with torch.no_grad():
+    ...     neutral = model(**anthropometry.to_model_kwargs())
+    ...     bone_poses = neutral['bone_poses'][0].cpu().numpy()
+    >>> pose = estimate_initial_pose(model, landmarks, bone_poses)
+    """
+
+    # Select MediaPipe landmarks corresponding to the anatomical joints
+    # used during Anny skeletal calibration.
+    #
+    # The ordering must match the joint ordering expected by _lengths():
+    #
+    #   shoulders, elbows, wrists, hips, knees, ankles
+    #
+    # Each consecutive pair contains the left and right anatomical sides.
+    ids = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]
+
+    # Extract world-space coordinates rather than image-space landmarks.
+    #
+    # Euclidean distances are invariant under rigid rotations and
+    # translations. Consequently, the conversion between MediaPipe and
+    # Anny coordinate axes is unnecessary at this stage.
+    #
+    # Shape: (12, 3).
+    xyz = np.asarray(landmarks.world_xyz, dtype=float)[ids]
+
+    # A landmark must have passed MediaPipe's validity checks and must
+    # contain three finite world-space coordinates.
+    #
+    # Shape: (12,).
+    valid = np.asarray(landmarks.valid, dtype=bool)[
+        ids
+    ] & np.isfinite(xyz).all(1)
+
+    # After selecting the twelve landmarks, positions 0 and 1 correspond
+    # to the shoulders, while positions 6 and 7 correspond to the hips.
+    #
+    # These four landmarks are mandatory because they define the torso
+    # geometry and the anatomical frame used during pose initialization.
+    if not valid[[0, 1, 6, 7]].all():
+        raise ValueError(
+            'Skeleton initialization requires both hips and shoulders.'
+        )
+
+    # Compute the same eleven anatomical measurements used to calibrate
+    # the Anny skeleton. Using a shared measurement function guarantees
+    # consistent ordering and distance definitions across both models.
+    #
+    # Shape: (11,).
+    observed = _lengths(xyz)
+
+    # Shoulder width, hip width and torso length must be non-degenerate.
+    # A near-zero distance would indicate an unusable anatomical reference.
+    if np.any(observed[:3] < 1e-6):
+        raise ValueError('Degenerate shoulder, hip or torso measurement.')
+
+    # Combine visibility and presence into a single confidence score for
+    # each landmark. A landmark should contribute strongly only when both
+    # its presence and visibility are considered reliable.
+    #
+    # This product is a heuristic confidence weight.
+    confidence = np.asarray(
+        landmarks.visibility
+    )[ids] * np.asarray(landmarks.presence)[ids]
+
+    # Remove invalid or non-finite confidence values and ensure that all
+    # remaining weights belong to the normalized interval [0, 1].
+    confidence = np.where(
+        valid & np.isfinite(confidence),
+        np.clip(confidence, 0, 1),
+        0,
+    )
+
+    # Group landmark confidences into anatomical left/right pairs.
+    #
+    #   s: shoulders
+    #   e: elbows
+    #   w: wrists
+    #   h: hips
+    #   k: knees
+    #   a: ankles
+    #
+    # Each variable contains two confidence values.
+    s, e, w, h, k, a = confidence.reshape(6, 2)
+
+    # Assign a confidence weight to each anatomical measurement.
+    #
+    # A distance is only as reliable as its least reliable endpoint.
+    # Torso length depends on both shoulders and both hips, so its
+    # confidence is determined by the weakest of all four landmarks.
+    #
+    # Limb measurements retain independent left and right weights,
+    # allowing one side to compensate for an occluded opposite side.
+    #
+    # Shape: (11,), following the measurement ordering of _lengths().
+    weights = np.array([
+        min(s),                        # Shoulder width.
+        min(h),                        # Hip width.
+        min(*s, *h),                   # Torso length.
+        *np.minimum(s, e),             # Upper arms.
+        *np.minimum(e, w),             # Forearms.
+        *np.minimum(h, k),             # Thighs.
+        *np.minimum(k, a),             # Lower legs.
+    ], dtype=float)
+
+    # Exclude missing, non-finite and geometrically degenerate distances
+    # from both scale estimation and morphological optimization.
+    weights[(observed < 1e-6) | ~np.isfinite(observed)] = 0
+
+    # The first three measurements describe the torso, while the
+    # remaining eight measurements form four bilateral anatomical pairs.
+    #
+    # Reshape these eight weights into a (4, 2) view of the original
+    # array so that in-place normalization also updates 'weights'.
+    pairs = weights[3:].reshape(4, 2)
+
+    # Limit the total contribution of each bilateral region to one.
+    #
+    # For example, two fully reliable arms would otherwise contribute
+    # twice as much as a fully reliable shoulder width measurement.
+    #
+    # Dividing by max(1, pair_sum) preserves low-confidence measurements
+    # without artificially increasing their influence.
+    pairs /= np.maximum(1., pairs.sum(axis=1, keepdims=True))
+
+    # Select only reliable measurements before performing arithmetic.
+    #
+    # Explicit selection is necessary because multiplying NaN by zero
+    # would still produce NaN and contaminate the optimization.
+    use = weights > 0
+
+    if not use.any():
+        raise ValueError('No reliable skeletal measurements.')
+
+    # Retrieve the neutral Anny measurements corresponding to the
+    # available MediaPipe observations.
+    #
+    # From this point onward, M denotes the number of usable measurements,
+    # with M <= 11.
+    #
+    # Shape: (M,).
+    neutral = calibration[0, use]
+
+    # Express observed lengths as ratios relative to the neutral skeleton.
+    #
+    # A value of 1.0 indicates equal anatomical lengths, while 1.2
+    # indicates an observed segment 20 percent longer than its neutral
+    # Anny counterpart.
+    #
+    # Relative measurements also prevent longer anatomical segments
+    # from dominating the objective solely because of their physical size.
+    relative = observed[use] / neutral
+
+    # Convert the calibrated positive and negative configurations into
+    # relative deviations from the neutral skeletal measurements.
+    #
+    # Subtracting one transforms length ratios into signed variations:
+    #
+    #   1.20 -> +0.20    A 20 percent increase.
+    #   0.85 -> -0.15    A 15 percent decrease.
+    #
+    # The calibration rows are divided into two independent response
+    # matrices because positive and negative morphological deformations
+    # may have different amplitudes.
+    #
+    # Each row represents one modifier and each column represents one
+    # anatomical measurement.
+    #
+    # Shapes: (N, M) and (N, M).
+    positive, negative = np.split(
+        calibration[1:, use] / neutral - 1.,
+        2,
+    )
+
+    # Estimate the common size difference between MediaPipe and Anny
+    # using the weighted average of all reliable measurement ratios.
+    #
+    # Using multiple anatomical measurements avoids making the entire
+    # normalization dependent on a single potentially inaccurate segment,
+    # such as a strongly flexed torso.
+    scale = np.average(relative, weights=weights[use])
+
+    # Remove the estimated common scale while preserving differences in
+    # relative body proportions.
+    #
+    # For example, if every observed segment is exactly 20 percent longer
+    # than its neutral counterpart, scale will be 1.2 and all normalized
+    # target measurements will become 1.0.
+    #
+    # Such a subject therefore requires no proportional modification.
+    target = relative / scale
+
+    # scipy.optimize.least_squares minimizes the sum of squared residuals.
+    #
+    # To obtain a weighted squared error w * error^2, each residual must
+    # be multiplied by sqrt(w) before being passed to the optimizer:
+    #
+    #   (sqrt(w) * error)^2 = w * error^2
+    #
+    # Multiplying directly by w would unintentionally square the weights.
+    importance = np.sqrt(weights[use])
+
+    def residual(params: np.ndarray) -> np.ndarray:
+        """
+        Compute weighted measurement and regularization residuals.
+
+        Parameters
+        ----------
+        params : np.ndarray
+            Optimization vector of length N + 1.
+
+            The first N entries contain the signed morphological
+            coefficients. The final entry contains a non-negative
+            correction to the initial scale normalization.
+
+        Returns
+        -------
+        np.ndarray
+            Residual vector of length M + N containing the weighted
+            discrepancies of the M reliable anatomical measurements,
+            followed by N morphological regularization residuals.
+        """
+        changes = params[:-1]
+
+        # Approximate the skeletal response by combining the independently
+        # calibrated contributions of all morphological modifiers.
+        #
+        # A positive coefficient selects the corresponding positive
+        # calibration response. A negative coefficient selects the
+        # negative response using its absolute magnitude.
+        #
+        # For example:
+        #
+        #   changes                 = [+0.4, -0.2, 0.0]
+        #   maximum(changes, 0)     = [ 0.4,  0.0, 0.0]
+        #   maximum(-changes, 0)    = [ 0.0,  0.2, 0.0]
+        #
+        # The matrix products accumulate the contribution of every
+        # modifier to every anatomical measurement.
+        #
+        # The constant 1.0 represents the neutral relative length.
+        #
+        # Shape: (M,).
+        predicted = (
+            1.
+            + np.maximum(changes, 0.) @ positive
+            + np.maximum(-changes, 0.) @ negative
+        )
+
+        # The final optimization parameter adjusts the common scale of
+        # the normalized observations.
+        #
+        # This allows the optimizer to distinguish differences in overall
+        # skeletal size from differences in anatomical proportions.
+        #
+        # Anatomical measurement residuals are weighted according to
+        # their reliability.
+        measurement_residuals = importance * (
+            predicted - params[-1] * target
+        )
+
+        # Penalize large morphological deviations from the neutral body.
+        #
+        # This reduces overfitting to noisy MediaPipe measurements and
+        # favours conservative solutions when several morphological
+        # configurations explain similar skeletal proportions.
+        #
+        # A coefficient at either extreme (-1 or +1) introduces the same
+        # squared penalty as a 5 percent measurement residual with unit
+        # confidence.
+        #
+        # The penalty is applied independently to each modifier.
+        regularization_residuals = 0.05 * changes
+
+        # Return individual residuals rather than their squared sum.
+        # The least-squares solver performs the squaring and aggregation.
+        return np.r_[measurement_residuals, regularization_residuals]
+
+    n = len(_SKELETON_CHANGES)
+
+    # Initialize the optimization from the neutral skeletal morphology:
+    #
+    #   - N morphological coefficients initialized to zero.
+    #   - One global scale correction initialized to one.
+    #
+    # Constrain every morphological coefficient to [-1, 1] and prevent
+    # negative scale corrections.
+    #
+    # The optimizer evaluates the inexpensive calibrated approximation
+    # during each iteration, avoiding repeated Anny forward passes.
+    result = least_squares(
+        residual,
+        np.r_[np.zeros(n), 1.],
+        bounds=(
+            np.r_[-np.ones(n), 0.],
+            np.r_[np.ones(n), np.inf],
+        ),
+    )
+
+    if not result.success:
+        raise RuntimeError(
+            f'Skeletal initialization failed: {result.message}'
+        )
+
+    # Convert the optimized morphological coefficients into Anny's named
+    # local-change representation.
+    #
+    # Fitted lengths approximate correction * observed / scale.
+    # Invert that relation to convert from Anny to MediaPipe units.
+    correction = float(result.x[-1])
+    if correction <= 1e-8:
+        raise RuntimeError('Degenerate skeletal scale correction.')
+    anthropometry = AnnyAnthropometry(
+        local_changes=dict(zip(_SKELETON_CHANGES, result.x[:-1].tolist()))
+    )
+    return anthropometry, float(scale / correction)
 
 
 def _frame(left: np.ndarray, up: np.ndarray) -> np.ndarray:
@@ -83,7 +962,7 @@ def estimate_initial_pose(
         irrelevant to this stage.
     neutral_bone_poses : np.ndarray
         Neutral forward output in model bone order, shape (J, 4, 4).
-        Use model()['bone_poses'][0].detach().cpu().numpy() once per rig.
+        Use the unposed bone matrices for this image's fitted proportions.
 
     Returns
     -------
@@ -209,3 +1088,188 @@ def estimate_initial_pose(
         name: tuple(Rotation.from_matrix(matrix).as_rotvec().tolist())
         for name, matrix in rotations.items()
     })
+
+
+def estimate_initial_camera(
+    landmarks: PoseLandmarksResult,
+    *,
+    image_size: tuple[int, int],
+    bbox: tuple[int, int, int, int],
+    anny_to_mp_scale: float,
+    root_to_hips: np.ndarray,
+    focal_px: float | None = None,
+) -> AnnyCamera:
+    """
+    Fit a full-frame pinhole camera to paired MediaPipe 3D and 2D observations.
+
+    Parameters
+    ----------
+    landmarks : PoseLandmarksResult
+        Crop-local pixel coordinates and corresponding hip-relative world
+        points. Use the same twelve anatomical anchors as the skeleton fit.
+        The assumed camera axes are right, down and away from the viewer.
+    image_size : tuple of int
+        Width and height of the EXIF-corrected image before cropping.
+    bbox : tuple of int
+        Exclusive (x1, y1, x2, y2) bounds of the unscaled MediaPipe crop.
+    anny_to_mp_scale : float
+        MediaPipe units per Anny unit, returned by prepare_raw_skeleton.
+    root_to_hips : np.ndarray
+        Vector from the posed Anny root to its hip midpoint, in Anny axes
+        and units. Supply zeros only if the two origins coincide.
+    focal_px : float, optional
+        Known focal length in full-frame pixels. When omitted, estimate
+        a shared focal length for both axes if depth variation permits.
+
+    Returns
+    -------
+    AnnyCamera
+        Square-pixel camera with principal point at the full-frame centre.
+        Translation places the Anny root in camera coordinates, in mesh units.
+
+    Raises
+    ------
+    ValueError
+        If the input geometry is invalid or too few usable anchors remain.
+    RuntimeError
+        If the nonlinear reprojection fit fails.
+
+    Notes
+    -----
+    The initial pose already includes global body orientation. Fitting an
+    extra camera rotation here would duplicate that degree of freedom.
+    With centred pixels and hip-relative coordinates the projection is
+    u = f * (X + tx) / (Z + tz), with an analogous expression for v.
+
+    For a nearly planar subject only the ratio f / tz is well constrained.
+    In that case fix f to the longer image dimension unless supplied.
+    This fallback is an initialization heuristic, not a sensor calibration.
+    """
+    width, height = image_size
+    x1, y1, x2, y2 = bbox
+    if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+        raise ValueError('Invalid crop bounds for the original frame.')
+
+    if not np.isfinite(anny_to_mp_scale) or anny_to_mp_scale <= 0:
+        raise ValueError('Expected a positive Anny-to-MediaPipe scale.')
+
+    offset = np.asarray(root_to_hips, dtype=float)
+
+    if offset.shape != (3,) or not np.isfinite(offset).all():
+        raise ValueError('Expected a finite root-to-hips vector.')
+    size = float(max(image_size))
+    focal = size if focal_px is None else float(focal_px)
+
+    if not np.isfinite(focal) or focal <= 0:
+        raise ValueError('Expected a positive focal length in pixels.')
+
+    ids = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]
+    xyz = np.asarray(landmarks.world_xyz, dtype=float)[ids]
+    uv = np.asarray(landmarks.xy, dtype=float)[ids]
+    weight = (np.asarray(landmarks.visibility, dtype=float)[ids]
+              * np.asarray(landmarks.presence, dtype=float)[ids])
+    use = (np.asarray(landmarks.valid, dtype=bool)[ids]
+           & np.isfinite(xyz).all(1) & np.isfinite(uv).all(1)
+           & np.isfinite(weight) & (weight > 0))
+
+    if use.sum() < 4 or not use[6:8].all():
+        raise ValueError(
+            'Camera fitting requires both hips and at least four anchors.')
+
+    # Align the coordinate origins explicitly. Cropping translates pixel
+    # coordinates only. The focal length stays in full-resolution pixels.
+    cx, cy = width / 2., height / 2.
+    pixels = uv[use] + [x1 - cx, y1 - cy]
+    points = (xyz[use] - xyz[6:8].mean(0)) / anny_to_mp_scale
+    xy, z = points[:, :2], points[:, 2]
+    w = np.clip(weight[use], 0., 1.)
+    mean_xy = np.average(xy, axis=0, weights=w)
+    mean_uv = np.average(pixels, axis=0, weights=w)
+
+    # Weak perspective supplies a starting magnification in pixels per
+    # mesh unit. Centring both sets removes the unknown image translation.
+    spread = np.sum(w[:, None] * (xy - mean_xy) ** 2)
+
+    if spread < 1e-10:
+        raise ValueError('Insufficient spatial extent for camera estimation.')
+
+    magnification = np.sum(w[:, None] * (xy - mean_xy)
+                           * (pixels - mean_uv)) / spread
+
+    if magnification <= 1e-6:
+        raise ValueError('Inconsistent 2D and 3D landmark directions.')
+
+    # Estimate focal length only if perspective has measurable leverage.
+    # Require roughly 3% relative depth range at the provisional distance.
+    depth_floor = max(0., -z.min()) + 1e-5
+    depth = max(
+        focal / magnification - np.average(z, weights=w),
+        depth_floor * 1.1
+    )
+    fit_focal = focal_px is None and np.ptp(z) > 0.03 * depth
+    start = [*(mean_uv / magnification - mean_xy), depth]
+    lower = [-np.inf, -np.inf, depth_floor]
+    upper = [np.inf, np.inf, np.inf]
+
+    if fit_focal:
+        # Broad heuristic bounds prevent a nearly orthographic solution
+        # from sending both focal length and camera distance to infinity.
+        start.append(focal)
+        lower.append(0.25 * size)
+        upper.append(5. * size)
+
+    def residual(params: np.ndarray) -> np.ndarray:
+        # Prevent individual joints with poor 2D/3D agreement from
+        # dominating the fit. Return one weighted residual per pixel axis.
+        f = params[3] if fit_focal else focal
+        projected = f * (xy + params[:2]) / (z + params[2])[:, None]
+        return ((projected - pixels) * np.sqrt(w[:, None])).ravel()
+
+    result = least_squares(
+        residual, start, bounds=(lower, upper), x_scale='jac',
+        loss='soft_l1', f_scale=max(1., 0.005 * max(x2 - x1, y2 - y1)),
+    )
+
+    if not result.success:
+        raise RuntimeError(f'Camera initialization failed: {result.message}')
+
+    # MediaPipe world landmarks are expressed relative to the midpoint
+    # between the left and right hips. Consequently, the translation
+    # estimated by the optimization (result.x[:3]) represents the
+    # position of that hip midpoint in camera coordinates.
+    #
+    # Anny, however, uses the skeleton root as its reference point.
+    # The root and the hip midpoint do not necessarily coincide.
+    # Their relative displacement depends on the mannequin's current
+    # anthropometry and pose.
+    #
+    # The supplied offset is the vector from the Anny root to the hip
+    # midpoint, expressed in the posed mannequin's coordinate system:
+    #
+    #     offset = hip_midpoint - root
+    #
+    # Before subtracting this vector from the estimated hip position,
+    # convert it from Anny's axis convention to the camera convention:
+    #
+    #     Camera X =  Anny X    (right)
+    #     Camera Y = -Anny Z    (down)
+    #     Camera Z =  Anny Y    (forward, away from the camera)
+    #
+    # The offset already incorporates the mannequin's estimated global
+    # orientation, so no additional pose rotation is required.
+    #
+    # Both quantities are now expressed in camera axes and Anny mesh
+    # units, allowing us to recover the root position:
+    #
+    #     root_camera = hip_midpoint_camera - offset_camera
+    #
+    # This position defines where the mannequin's root must be placed
+    # in the camera coordinate system during fitting and rendering.
+    hip_midpoint_camera = result.x[:3]
+    offset_camera = offset[[0, 2, 1]] * [1., -1., 1.]
+
+    root = hip_midpoint_camera - offset_camera
+
+    f = float(result.x[3]) if fit_focal else focal
+
+    return AnnyCamera(width, height, f, f, cx, cy, tuple(root.tolist()))

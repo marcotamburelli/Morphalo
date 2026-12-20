@@ -2,13 +2,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 import numpy as np
 import torch
 from PIL import Image
 
-from morphalo.cache.models import get_anny_model, get_mediapipe_pose_landmarker, get_yolo
+from morphalo.cache.models import (get_anny_model,
+                                   get_mediapipe_pose_landmarker,
+                                   get_sapiens2_pointmap_estimator, get_yolo)
 from morphalo.core.cuda_mem import CudaPostRunMixin
 from morphalo.core.paths import make_node_output_path
 from morphalo.dag import NodeRef
@@ -16,9 +18,12 @@ from morphalo.nodes.common.config_resolve import (SpecInput, resolve_dtype,
                                                   resolve_spec)
 from morphalo.nodes.common.device import is_cuda_device
 from morphalo.nodes.common.io import load_init_image, write_json_sidecar
-from morphalo.nodes.modeling3d.utils.anny_body_fitting import estimate_initial_pose
-from morphalo.nodes.modeling3d.utils.anny_model import Modifiers
+from morphalo.nodes.modeling3d.utils.anny_body_fitting import (
+    calibrate_raw_skeleton, estimate_initial_camera, estimate_initial_pose, prepare_raw_skeleton)
+from morphalo.nodes.modeling3d.utils.anny_model import AnnyBody, Modifiers
 from morphalo.nodes.preprocess.utils.geometry import expand_clip_bbox
+from morphalo.nodes.preprocess.utils.sapiens2_seg import (
+    SAPIENS2_CLASSES, move_inputs_to_device, predict_segments)
 from morphalo.nodes.sdxl_resolve import resolve_image_paths
 from morphalo.nodes.vision.human import (PoseLandmarksResult,
                                          mp_pose_landmarks_full,
@@ -261,6 +266,134 @@ def _extract_subject_landmarks(
     return bbox, crop_rgb, landmarks
 
 
+def _extract_surface_observations(
+    crop_rgb: np.ndarray,
+    *,
+    cfg: Config,
+    node_id: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Extract the observed subject silhouette and visible 3D surface.
+
+    Both semantic segmentation and pointmap estimation operate on the
+    same RGB crop used for MediaPipe landmark extraction, preserving
+    spatial correspondence between all image-space observations.
+
+    Semantic segmentation identifies the foreground region occupied
+    by the subject, including visible clothing and accessories.
+
+    Pointmap estimation associates each image pixel with a predicted
+    three-dimensional surface position in the coordinate system of
+    the underlying Sapiens2 model.
+
+    Parameters
+    ----------
+    crop_rgb : np.ndarray
+        RGB subject crop with shape (H, W, 3) and dtype uint8.
+    cfg : Config
+        Node configuration defining the segmentation and pointmap
+        checkpoints, execution device and inference precision.
+    node_id : str
+        Node identifier used for diagnostic and error messages.
+
+    Returns
+    -------
+    subject_mask : np.ndarray
+        Boolean array of shape (H, W). True values identify pixels
+        classified as belonging to the foreground subject.
+
+    pointmap : np.ndarray
+        Floating-point array of shape (H, W, 3) containing predicted
+        XYZ surface coordinates for each pixel.
+
+        Coordinates outside the subject mask must be excluded from
+        subsequent surface fitting.
+
+    Notes
+    -----
+    The pointmap represents only the surface visible from the original
+    observation viewpoint. It contains no direct information about
+    occluded or rear-facing anatomical surfaces.
+
+    The predicted XYZ coordinates retain the native Sapiens2 coordinate
+    convention. Geometric alignment with the Anny skeleton and camera
+    coordinate system is performed separately.
+
+    Gradient tracking is disabled during observation extraction because
+    the resulting measurements remain constant throughout fitting.
+    """
+    image = Image.fromarray(crop_rgb)
+
+    h, w = crop_rgb.shape[:2]
+
+    # Estimate semantic labels at the original crop resolution.
+    segments, _ = predict_segments(
+        image,
+        model_id=cfg.segment_model,
+        device=cfg.device,
+        dtype=cfg.dtype,
+        error_prefix='AnnyBodyReconstruction',
+    )
+
+    # Retain all foreground classes regardless of their anatomical
+    # or clothing-related semantic classification.
+    subject_mask = segments != SAPIENS2_CLASSES['background']
+
+    if not np.any(subject_mask):
+        raise RuntimeError(
+            f"'{node_id}': Sapiens2 returned an empty subject mask."
+        )
+
+    # Load the pointmap processor and estimation model.
+    processor, model = get_sapiens2_pointmap_estimator(
+        model_id=cfg.point_map_model,
+        device=cfg.device,
+        dtype=cfg.dtype,
+    )
+
+    model_dtype = next(model.parameters()).dtype
+
+    inputs = processor(
+        images=image,
+        return_tensors='pt',
+    )
+
+    inputs = move_inputs_to_device(
+        dict(inputs),
+        device=cfg.device,
+        dtype=model_dtype,
+    )
+
+    with torch.inference_mode():
+        outputs = model(**inputs)
+
+        # Remove preprocessing padding and restore the original crop
+        # resolution. The processor also applies the predicted metric
+        # scale when available.
+        result = processor.post_process_pointmap_estimation(
+            outputs,
+            source_sizes=[(h, w)],
+        )[0]
+
+        # Convert channel-first XYZ coordinates into a pixel-indexed
+        # representation so that pointmap[y, x] returns an XYZ vector.
+        pointmap = (
+            result['pointmap']
+            .permute(1, 2, 0)
+            .float()
+            .cpu()
+            .numpy()
+        )
+
+    if pointmap.shape != (h, w, 3):
+        raise RuntimeError(
+            f"'{node_id}': unexpected pointmap shape "
+            f"{pointmap.shape}, expected {(h, w, 3)}."
+        )
+
+    return subject_mask, pointmap
+
+
 @dataclass
 class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
     """
@@ -302,25 +435,14 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
             ext='pt',
         )
 
-        # Generate the neutral morphology once and retain the skeletal
-        # reference required for subsequent forward kinematics.
+        # Load the Anny model shared across all input images.
         anny_model = get_anny_model(
             device=cfg.device,
             dtype=torch.float32,
         )
 
-        with torch.no_grad():
-            neutral = anny_model()
-
-            rest_bone_poses = neutral['rest_bone_poses']
-
-            neutral_bone_poses = (
-                neutral['bone_poses'][0]
-                .cpu()
-                .numpy()
-            )
-
-            del neutral
+        # Calibrate the skeletal response once for all input images.
+        calibration = calibrate_raw_skeleton(anny_model)
 
         for path in paths:
             image = load_init_image(
@@ -336,18 +458,62 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 node_id=node_id,
             )
 
-            # Preliminary pose fitting using landmark and neutral bone pose
+            # Estimate initial anthropometric proportions from landmarks.
+            initial_anthropometry, anny_to_mp_scale = prepare_raw_skeleton(
+                landmarks,
+                calibration,
+            )
+
+            # Rebuild the unposed skeleton after adjusting its proportions.
+            # Both local bone axes and joint positions may have changed.
+            with torch.no_grad():
+                neutral = anny_model(
+                    **initial_anthropometry.to_model_kwargs()
+                )
+
+                rest_bone_poses = neutral['rest_bone_poses']
+                neutral_bone_poses = (
+                    neutral['bone_poses'][0]
+                    .cpu()
+                    .numpy()
+                )
+
+                del neutral
+
+            # Estimate local rotations using the adjusted skeleton.
             initial_pose = estimate_initial_pose(
                 model=anny_model,
                 landmarks=landmarks,
                 neutral_bone_poses=neutral_bone_poses,
             )
 
-            # output = anny_model(
-            #     pose_parameters=initial_pose.to_pose_parameters(anny_model),
-            # )
 
-            # vertices = output['vertices']
+            # Locate the hip midpoint relative to the posed root without
+            # evaluating the skinned mesh again.
+            with torch.no_grad():
+                _, posed = anny_model.get_bone_transforms(
+                    initial_pose.to_pose_parameters(anny_model), rest_bone_poses,
+                )
+                labels = anny_model.bone_labels
+                hips = [labels.index(f'upperleg01.{side}') for side in ('L', 'R')]
+                heads = posed[0, :, :3, 3]
+                offset = heads[hips].mean(0) - heads[labels.index('root')]
+
+            initial_camera = estimate_initial_camera(
+                landmarks,
+                image_size=image.size,
+                bbox=bbox,
+                anny_to_mp_scale=anny_to_mp_scale,
+                root_to_hips=offset.cpu().numpy(),
+            )
+            initial_body = AnnyBody(initial_anthropometry, initial_pose, initial_camera)
+
+            # Extract the observed silhouette and visible 3D surface.
+            subject_mask, pointmap = _extract_surface_observations(
+                crop_rgb,
+                cfg=cfg,
+                node_id=node_id,
+            )
 
         # TODO
         # for each image:
