@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
 import numpy as np
 import torch
@@ -20,8 +20,12 @@ from morphalo.nodes.common.device import is_cuda_device
 from morphalo.nodes.common.io import load_init_image, write_json_sidecar
 from morphalo.nodes.modeling3d.utils.anny_body_fitting import (
     calibrate_raw_skeleton, estimate_initial_camera, estimate_initial_pose,
-    prepare_raw_skeleton, project_vertices)
+    fit_body, prepare_raw_skeleton, project_vertices)
 from morphalo.nodes.modeling3d.utils.anny_model import AnnyBody, Modifiers
+from morphalo.nodes.modeling3d.utils.pointmap_pyramid import (
+    build_pointmap_pyramid, sample_pointmap)
+from morphalo.nodes.modeling3d.utils.voxel_visibility import (
+    estimate_visibility_grid, select_visible_vertices)
 from morphalo.nodes.preprocess.utils.geometry import expand_clip_bbox
 from morphalo.nodes.preprocess.utils.sapiens2_seg import (
     SAPIENS2_CLASSES, move_inputs_to_device, predict_segments)
@@ -30,6 +34,10 @@ from morphalo.nodes.vision.human import (PoseLandmarksResult,
                                          mp_pose_landmarks_full,
                                          person_bboxes_xyxy,
                                          select_person_bbox_xyxy)
+
+
+if TYPE_CHECKING:
+    from anny import Anny
 
 
 @dataclass
@@ -395,9 +403,83 @@ def _extract_surface_observations(
     return subject_mask, pointmap
 
 
+def _reconstruct_body(
+    model: Anny,
+    initial_body: AnnyBody,
+    pointmap: np.ndarray,
+    subject_mask: np.ndarray,
+) -> AnnyBody:
+    """
+    Prepare fixed geometric observations and fit one initialized mannequin.
+
+    Parameters
+    ----------
+    model : Anny
+        Cached rig used to estimate the initial skeleton and pose.
+    initial_body : AnnyBody
+        Landmark-based initialization with full-frame camera intrinsics.
+    pointmap : np.ndarray
+        Crop-indexed XYZ samples (H, W, 3). Coordinates must already
+        share the camera axes and mesh units used by the mannequin.
+    subject_mask : np.ndarray
+        Foreground mask (H, W) registered to the same image crop.
+
+    Returns
+    -------
+    AnnyBody
+        Refined anthropometry, local pose and camera placement.
+
+    Notes
+    -----
+    Visibility uses the original image frame throughout optimization.
+    The crop only selects observed pixels. Its offset must never be
+    added to the three-dimensional point coordinates.
+    """
+    camera = initial_body.camera
+    with torch.no_grad():
+        output = model(**initial_body.to_model_kwargs(model))
+        root = output['bone_poses'][0, model.bone_labels.index('root'), :3, 3]
+        xyz, uv = project_vertices(output['vertices'][0], root, camera)
+        depth = xyz[:, 2]
+
+        # Calibrate once. Front-layer membership changes at every iteration.
+        grid = estimate_visibility_grid(
+            uv, depth, model.get_triangular_faces(),
+            image_size=(camera.width, camera.height),
+            focal_px=camera.fx,
+        )
+        visible = select_visible_vertices(uv, depth, grid)
+        target_count = int(visible.sum().item())
+
+    if not target_count:
+        raise ValueError('The initial mannequin has no visible vertices.')
+
+    # Match sampling densities once, keeping the observed surface fixed
+    # even when the number of visible mannequin vertices changes.
+    samples = sample_pointmap(pointmap, subject_mask,
+                              target_count=target_count)
+    pyramid = build_pointmap_pyramid(samples)
+
+    # Rebuild the mesh inside the fitting loop with gradient tracking.
+    return fit_body(
+        model=model,
+        initial_body=initial_body,
+        visibility_grid=grid,
+        pointmap_pyramid=pyramid,
+    )
+
+
 @dataclass
 class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
-    """
+    """Fit one body per image and export the requested body parameters.
+
+    The selected output channels are serialized into a PyTorch (.pt)
+    artifact. A separate JSON sidecar records the artifact path, input
+    images, model configuration and reconstruction parameters.
+
+    Multiple images are interpreted as views of one identity. Only
+    anthropometry can be requested in that case, with equal weight
+    assigned to each view. Channel changes are reserved for future use.
     """
 
     path: Union[str, Path, List[Union[str, Path]]] = None
@@ -409,9 +491,6 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
         return is_cuda_device(spec.get('model', {}).get('device', 'cuda'))
 
     def run(self, output_dir, input: Optional[Dict[str, Dict]] = None) -> Dict[str, Any]:
-        # Local imports to avoid hard dependency if node unused
-        import cv2
-
         spec = resolve_spec(self.spec)
 
         node_id = self.id
@@ -430,12 +509,6 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                         f"'{node_id}': only 'anthropometry' channel allows multi image input."
                     )
 
-        out_path = make_node_output_path(
-            out_dir=Path(output_dir),
-            node_id=self.id,
-            ext='pt',
-        )
-
         # Load the Anny model shared across all input images.
         anny_model = get_anny_model(
             device=cfg.device,
@@ -445,6 +518,7 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
         # Calibrate the skeletal response once for all input images.
         calibration = calibrate_raw_skeleton(anny_model)
 
+        fitted_bodies = []
         for path in paths:
             image = load_init_image(
                 path,
@@ -514,26 +588,6 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 camera=initial_camera
             )
 
-            # Generate the initial posed mesh and place it in camera space.
-            # Gradients are unnecessary during initialization. The mesh
-            # will be regenerated with trainable parameters during fitting.
-            with torch.no_grad():
-                output = anny_model(
-                    **initial_body.to_model_kwargs(anny_model)
-                )
-
-                vertices = output['vertices'][0]
-
-                root = output['bone_poses'][
-                    0, anny_model.bone_labels.index('root'), :3, 3
-                ]
-
-                camera_vertices, uv = project_vertices(
-                    vertices,
-                    root,
-                    initial_camera,
-                )
-
             # Extract the observed silhouette and visible 3D surface.
             subject_mask, pointmap = _extract_surface_observations(
                 crop_rgb,
@@ -541,22 +595,65 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 node_id=node_id,
             )
 
-        # TODO
-        # for each image:
-        #   calculate landmarks -> apply a raw pose to neutral mannequin calculating rotation of each articular chain --- DONE
-        #   calculate both point map and subject binary mask -> use those artifact to start the pose fitting -> calculate anthorpometric, pose and camera parameters
-        #   in case of antropometric channel only (the only case allowing multiple images) calculate average of antropometric parameters
-        #   apply for each channel defines changes
+            fitted_bodies.append(_reconstruct_body(
+                model=anny_model,
+                initial_body=initial_body,
+                pointmap=pointmap,
+                subject_mask=subject_mask,
+            ))
 
-        # TODO save the produced artifact
+        # A single view can supply any requested channel. Multiple views
+        # share the same model labels and supply anthropometry only.
+        channels = {}
+        if len(fitted_bodies) == 1:
+            for output in cfg.outputs:
+                channel = getattr(fitted_bodies[0], output.channel)
+                channels[output.channel] = channel.to_dict()
+        else:
+            shapes = [body.anthropometry.to_dict() for body in fitted_bodies]
+            channels['anthropometry'] = {
+                group: {
+                    label: float(np.mean([shape[group][label]
+                                 for shape in shapes]))
+                    for label in coefficients
+                }
+                for group, coefficients in shapes[0].items()
+            }
+
+        # TODO Apply per-channel changes once their semantics are defined.
+
+        out_path = make_node_output_path(
+            out_dir=Path(output_dir),
+            node_id=self.id,
+            ext='pt',
+        )
+
+        torch.save(channels, out_path)
 
         out = {
             'ok': True,
             'node': self.op,
             'id': node_id,
+            'body_params': str(out_path),
             'model': {
                 'device': cfg.device,
+                'dtype': str(cfg.dtype),
+                'segment_model': cfg.segment_model,
+                'point_map_model': cfg.point_map_model,
+                'pose_landmarker_task': cfg.pose_landmarker_task,
+                'yolo_model': cfg.yolo_model,
             },
+            'params': {
+                'yolo_confidence': cfg.yolo_confidence,
+                'yolo_expansion': cfg.yolo_expansion,
+                'outputs': [
+                    {
+                        'channel': o.channel,
+                        **({'changes': o.changes} if o.changes is not None else {})
+                    }
+                    for o in cfg.outputs
+                ]
+            }
         }
 
         if len(paths) > 1:
