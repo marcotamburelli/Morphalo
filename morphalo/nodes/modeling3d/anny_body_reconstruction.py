@@ -21,7 +21,7 @@ from morphalo.nodes.common.io import load_init_image, write_json_sidecar
 from morphalo.nodes.modeling3d.utils.anny_body_fitting import (
     calibrate_raw_skeleton, estimate_initial_camera, estimate_initial_pose,
     fit_body, prepare_raw_skeleton, project_vertices)
-from morphalo.nodes.modeling3d.utils.anny_model import AnnyBody, Modifiers
+from morphalo.nodes.modeling3d.utils.anny_model import AnnyAnthropometry, AnnyBody
 from morphalo.nodes.modeling3d.utils.pointmap_pyramid import (
     build_pointmap_pyramid, sample_pointmap)
 from morphalo.nodes.modeling3d.utils.voxel_visibility import (
@@ -56,7 +56,7 @@ class Config:
 @dataclass
 class OutputParams:
     channel: Literal['anthropometry', 'pose', 'camera']
-    changes: Optional[dict[str, Modifiers]] = None
+    changes: Optional[dict[str, Any]] = None
 
 
 def _read_output(o: dict | str, node_id: str) -> OutputParams:
@@ -78,6 +78,18 @@ def _read_output(o: dict | str, node_id: str) -> OutputParams:
             f"'{node_id}': invalid output channel {channel!r}. "
             "Expected 'anthropometry', 'pose' or 'camera'."
         )
+
+    if changes is not None:
+        if not isinstance(changes, dict):
+            raise ValueError(
+                f"'{node_id}': {channel}.changes must be a dictionary.")
+        if channel != 'camera':
+            groups = {'rotations'} if channel == 'pose' else {
+                'phenotypes', 'local_changes'}
+            for group, values in changes.items():
+                if group not in groups or not isinstance(values, dict):
+                    raise ValueError(
+                        f"'{node_id}': invalid {channel}.changes.{group}.")
 
     return OutputParams(
         channel=channel,
@@ -479,7 +491,34 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
 
     Multiple images are interpreted as views of one identity. Only
     anthropometry can be requested in that case, with equal weight
-    assigned to each view. Channel changes are reserved for future use.
+    assigned to each view.
+
+    Each entry in params.outputs accepts a channel name or a dictionary
+    with channel and optional changes. Edits apply once after fitting and
+    multi-view averaging. Unspecified parameters retain their fitted values.
+    Each operation contains exactly one key, set or adjust.
+
+    - anthropometry: phenotypes and local_changes map coefficient names
+      to operations. Adjust moves a fraction in [-1, 1] of the remaining
+      distance toward the lower or upper bound. See AnnyAnthropometry.modified.
+    - pose: rotations maps bone labels to rotation vectors in radians.
+      Adjust composes a rotation in the currently posed bone frame.
+      Quote dotted bone labels such as 'upperarm01.L' in HOCON.
+    - camera: fx, fy, cx and cy use pixels. Translation uses the root
+      position in camera axes and mesh units. Adjust adds a signed offset.
+
+    Examples
+    --------
+    Valid entries for params.outputs include:
+
+    >>> outputs = [
+    ...     {'channel': 'anthropometry', 'changes': {
+    ...         'phenotypes': {'muscle': {'adjust': 0.2}}}},
+    ...     {'channel': 'pose', 'changes': {
+    ...         'rotations': {'root': {'set': [0., 0., 0.]}}}},
+    ...     {'channel': 'camera', 'changes': {
+    ...         'translation': {'adjust': [0., 0., 0.1]}}},
+    ... ]
     """
 
     path: Union[str, Path, List[Union[str, Path]]] = None
@@ -602,25 +641,44 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 subject_mask=subject_mask,
             ))
 
-        # A single view can supply any requested channel. Multiple views
-        # share the same model labels and supply anthropometry only.
+        # Average the observed identity first. Corrections belong to the
+        # exported channel and must never feed back into the fitting loop.
         channels = {}
-        if len(fitted_bodies) == 1:
-            for output in cfg.outputs:
-                channel = getattr(fitted_bodies[0], output.channel)
-                channels[output.channel] = channel.to_dict()
-        else:
-            shapes = [body.anthropometry.to_dict() for body in fitted_bodies]
-            channels['anthropometry'] = {
-                group: {
-                    label: float(np.mean([shape[group][label]
-                                 for shape in shapes]))
-                    for label in coefficients
-                }
-                for group, coefficients in shapes[0].items()
-            }
+        for output in cfg.outputs:
+            name = output.channel
+            channel = getattr(fitted_bodies[0], name)
 
-        # TODO Apply per-channel changes once their semantics are defined.
+            if len(fitted_bodies) > 1:
+                # The input validation above permits only anthropometry here.
+                shapes = [body.anthropometry.to_dict()
+                          for body in fitted_bodies]
+                channel = AnnyAnthropometry.from_dict({
+                    group: {
+                        label: float(
+                            np.mean([shape[group][label] for shape in shapes]))
+                        for label in coefficients
+                    }
+                    for group, coefficients in shapes[0].items()
+                })
+
+            changes = output.changes
+
+            if changes:
+                try:
+                    if name == 'anthropometry':
+                        channel = channel.modified(**changes)
+                        channel.validate(anny_model)
+                    elif name == 'pose':
+                        channel = channel.modified(changes['rotations'])
+                        channel.validate(anny_model)
+                    else:
+                        channel = channel.modified(changes)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"'{node_id}': invalid {name}.changes: {exc}"
+                    ) from exc
+
+            channels[name] = channel.to_dict()
 
         out_path = make_node_output_path(
             out_dir=Path(output_dir),

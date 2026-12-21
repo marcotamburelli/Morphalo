@@ -6,7 +6,7 @@ loop and convert them to Python numbers only when exporting a solution.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from math import isfinite
 from typing import TYPE_CHECKING, Self
 
@@ -47,14 +47,27 @@ def _bounded(name: str, value: float, lower: float) -> float:
     return value
 
 
+def _operation(name: str, operation: dict) -> tuple[str, object]:
+    """Require one unambiguous operation per modified value."""
+    if not isinstance(operation, dict) or len(operation) != 1:
+        raise ValueError(
+            f'{name} requires exactly one set or adjust operation.')
+
+    key, value = next(iter(operation.items()))
+
+    if key not in ('set', 'adjust'):
+        raise ValueError(f'Unknown operation {key!r} for {name}.')
+
+    return key, value
+
+
 def _modified(values: dict[str, float], changes: Modifiers | None,
               lower: float, default: float) -> dict[str, float]:
     result = values.copy()
+
     for name, operation in (changes or {}).items():
-        if not isinstance(operation, dict) or len(operation) != 1:
-            raise ValueError(
-                f'{name} requires exactly one set or adjust operation.')
-        key, value = next(iter(operation.items()))
+        key, value = _operation(name, operation)
+
         if key == 'set':
             result[name] = _bounded(name, value, lower)
         elif key == 'adjust':
@@ -62,8 +75,7 @@ def _modified(values: dict[str, float], changes: Modifiers | None,
             x = _bounded(name, result.get(name, default), lower)
             limit = 1.0 if p >= 0 else lower
             result[name] = x + abs(p) * (limit - x)
-        else:
-            raise ValueError(f'Unknown operation {key!r} for {name}.')
+
     return result
 
 
@@ -227,6 +239,54 @@ class AnnyAnthropometry:
             - ``r-lowerarm-muscle-incr``: right forearm musculature.
             - ``l-upperarm-fat-incr``: left upper arm fat distribution.
             - ``r-upperarm-fat-incr``: right upper arm fat distribution.
+
+        Legs
+            - ``measure-upperleg-height-incr``: thigh length.
+            - ``measure-lowerleg-height-incr``: lower leg length.
+            - ``measure-thigh-circ-incr``: thigh circumference.
+            - ``measure-knee-circ-incr``: knee circumference.
+            - ``measure-calf-circ-incr``: calf circumference.
+            - ``measure-ankle-circ-incr``: ankle circumference.
+            - ``upperlegs-height-incr``: upper leg height.
+            - ``lowerlegs-height-incr``: lower leg height.
+            - ``l-upperleg-muscle-incr``: left thigh musculature.
+            - ``r-upperleg-muscle-incr``: right thigh musculature.
+            - ``l-lowerleg-muscle-incr``: left calf musculature.
+            - ``r-lowerleg-muscle-incr``: right calf musculature.
+            - ``l-upperleg-fat-incr``: left thigh fat distribution.
+            - ``r-upperleg-fat-incr``: right thigh fat distribution.
+            - ``l-lowerleg-fat-incr``: left lower leg fat distribution.
+            - ``r-lowerleg-fat-incr``: right lower leg fat distribution.
+            - ``l-upperleg-scale-horiz-incr``: left thigh width.
+            - ``r-upperleg-scale-horiz-incr``: right thigh width.
+            - ``l-upperleg-scale-depth-incr``: left thigh depth.
+            - ``r-upperleg-scale-depth-incr``: right thigh depth.
+            - ``l-upperleg-scale-vert-incr``: left thigh vertical scaling.
+            - ``r-upperleg-scale-vert-incr``: right thigh vertical scaling.
+            - ``l-lowerleg-scale-horiz-incr``: left lower leg width.
+            - ``r-lowerleg-scale-horiz-incr``: right lower leg width.
+            - ``l-lowerleg-scale-depth-incr``: left lower leg depth.
+            - ``r-lowerleg-scale-depth-incr``: right lower leg depth.
+            - ``l-lowerleg-scale-vert-incr``: left lower leg vertical scaling.
+            - ``r-lowerleg-scale-vert-incr``: right lower leg vertical scaling.
+            - ``l-leg-valgus-incr``: left leg valgus alignment.
+            - ``r-leg-valgus-incr``: right leg valgus alignment.
+
+        Feet
+            - ``l-foot-scale-incr``: overall left foot scaling.
+            - ``r-foot-scale-incr``: overall right foot scaling.
+            - ``l-foot-scale-horiz-incr``: left foot width.
+            - ``r-foot-scale-horiz-incr``: right foot width.
+            - ``l-foot-scale-depth-incr``: left foot depth.
+            - ``r-foot-scale-depth-incr``: right foot depth.
+            - ``l-foot-scale-vert-incr``: left foot height.
+            - ``r-foot-scale-vert-incr``: right foot height.
+            - ``l-foot-trans-forward``: forward left foot displacement.
+            - ``r-foot-trans-forward``: forward right foot displacement.
+            - ``l-foot-trans-out``: lateral left foot displacement.
+            - ``r-foot-trans-out``: lateral right foot displacement.
+            - ``l-foot-trans-up``: upward left foot displacement.
+            - ``r-foot-trans-up``: upward right foot displacement.
 
         Face
             - ``chin-width-incr``: chin width.
@@ -696,6 +756,44 @@ class AnnyPose:
         for name, vector in self.rotations.items():
             _vector(name, vector)
 
+    def modified(self, rotations: dict[str, dict[str, Vector3]]) -> Self:
+        """
+        Return a copy with selected local bone rotations edited.
+
+        Parameters
+        ----------
+        rotations : dict
+            Map each bone label to one set or adjust operation with a
+            three-component rotation vector in radians. Set replaces the
+            rotation. Adjust rotates about the currently posed local axes.
+            Missing source rotations start at identity.
+
+        Returns
+        -------
+        AnnyPose
+            Independent pose. Call validate(model) to check bone labels.
+        """
+        from scipy.spatial.transform import Rotation
+
+        result = self.rotations.copy()
+
+        for bone, operation in rotations.items():
+            key, value = _operation(bone, operation)
+            vector = _vector(bone, value)
+
+            if key == 'adjust' and any(vector):
+                # Compose in the bone frame. Adding rotation vectors would
+                # give a different result for rotations about distinct axes.
+                current = Rotation.from_rotvec(result.get(bone, (0., 0., 0.)))
+                delta = Rotation.from_rotvec(vector)
+                vector = tuple((current * delta).as_rotvec().tolist())
+            elif key == 'adjust':
+                vector = result.get(bone, vector)
+
+            result[bone] = vector
+
+        return type(self)(result)
+
     def to_pose_parameters(self, model: Anny) -> torch.Tensor:
         """
         Convert named skeletal rotations into homogeneous transformation
@@ -943,6 +1041,47 @@ class AnnyCamera:
     def from_dict(cls, d: dict) -> Self:
         """Restore camera parameters and validate the frame geometry."""
         return cls(**d)
+
+    def modified(self, changes: dict) -> Self:
+        """
+        Return a camera with selected parameters replaced or offset.
+
+        Parameters
+        ----------
+        changes : dict
+            Map fx, fy, cx or cy to a set or adjust operation in pixels.
+            Translation uses an XYZ vector in camera axes and mesh units.
+            Set replaces the value and adjust adds a signed displacement.
+
+        Returns
+        -------
+        AnnyCamera
+            Validated copy with the original frame dimensions.
+        """
+        _check_names(
+            changes,
+            ['fx', 'fy', 'cx', 'cy', 'translation'],
+            'camera'
+        )
+        updates = {}
+
+        for name, operation in changes.items():
+            key, value = _operation(name, operation)
+
+            if name == 'translation':
+                vector = _vector(name, value)
+                if key == 'adjust':
+                    vector = tuple(
+                        x + dx for x,
+                        dx in zip(self.translation, vector)
+                    )
+                updates[name] = vector
+            else:
+                number = _number(name, value)
+                updates[name] = number if key == 'set' \
+                    else getattr(self, name) + number
+
+        return replace(self, **updates)
 
     def to_dict(self) -> dict:
         """Return camera parameters suitable for JSON serialization."""

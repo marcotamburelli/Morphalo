@@ -1364,17 +1364,34 @@ def project_vertices(
 
 def _activation_resolution(label: str) -> float:
     """Unlock skeletal lengths before circumferences and smaller surface details."""
+
     if label in _SKELETON_CHANGES:
         return 32
+
     if label.startswith(('measure-', 'torso-scale-', 'hip-scale-')):
         return 64
-    if label.startswith(('torso-', 'breast-', 'buttocks-', 'stomach-', 'pelvis-')):
+
+    if label.startswith((
+        'torso-', 'breast-', 'buttocks-', 'stomach-', 'pelvis-',
+    )):
         return 128
-    if label.startswith(('l-upperarm-', 'r-upperarm-', 'l-lowerarm-', 'r-lowerarm-',
-                         'l-upperleg-', 'r-upperleg-', 'l-lowerleg-', 'r-lowerleg-')):
+
+    if label.startswith((
+        'l-upperarm-', 'r-upperarm-',
+        'l-lowerarm-', 'r-lowerarm-',
+        'l-upperleg-', 'r-upperleg-',
+        'l-lowerleg-', 'r-lowerleg-',
+        'l-foot-scale-', 'r-foot-scale-',
+    )):
         return 256
 
-    # Preserve unsupported and fine facial modifiers at their initial values.
+    # Keep redundant leg-length modifiers frozen. Their geometric
+    # effects are already represented by measure-upperleg-height-incr
+    # and measure-lowerleg-height-incr, activated at resolution 32.
+    #
+    # Foot translations and leg valgus modifiers remain frozen to
+    # reduce ambiguity between morphology and skeletal pose.
+    # Preserve unsupported and fine facial modifiers as well.
     return float('inf')
 
 
