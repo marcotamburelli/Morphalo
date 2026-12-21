@@ -1,7 +1,9 @@
-"""Geometric initialization of a neutral Anny skeleton from MediaPipe."""
+"""Initialize and fit a posed Anny body to an observed surface."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+import roma
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -10,6 +12,10 @@ from scipy.spatial.transform import Rotation
 from morphalo.nodes.modeling3d.utils.anny_model import AnnyAnthropometry, AnnyCamera, AnnyPose
 import torch
 from scipy.optimize import least_squares
+from .anny_model import AnnyBody
+from .local_chamfer import LocalChamfer
+from .pointmap_pyramid import PointmapLevel
+from .voxel_visibility import VisibilityGrid, select_visible_vertices
 
 if TYPE_CHECKING:
     from anny import Anny
@@ -35,6 +41,8 @@ _SKELETON_CHANGES = (
     'measure-upperleg-height-incr',
     'measure-lowerleg-height-incr',
 )
+
+_MAX_JOINT_ROTATION_CORRECTION = 0.6
 
 
 def _lengths(joints: np.ndarray) -> np.ndarray:
@@ -1273,3 +1281,316 @@ def estimate_initial_camera(
     f = float(result.x[3]) if fit_focal else focal
 
     return AnnyCamera(width, height, f, f, cx, cy, tuple(root.tolist()))
+
+
+def project_vertices(
+    vertices: torch.Tensor,
+    root: torch.Tensor,
+    camera: AnnyCamera,
+    *,
+    translation: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Place a posed Anny mesh in camera space and project it onto the image.
+
+    Parameters
+    ----------
+    vertices : torch.Tensor
+        Floating-point vertex positions (V, 3) from one Anny forward pass.
+        The mesh already includes the global rotation of the skeleton.
+    root : torch.Tensor
+        Posed root position (3,) from the same forward pass, in Anny axes
+        and mesh units. Use the translation column of the root bone pose.
+    camera : AnnyCamera
+        Pinhole intrinsics in original image pixels and the desired root
+        position in camera space, expressed in mesh units.
+    translation : torch.Tensor, optional
+        Current optimized root position (3,) in camera space. Overrides
+        camera.translation so gradients can reach the trainable tensor.
+        All tensor inputs must share the same device and floating dtype.
+
+    Returns
+    -------
+    camera_vertices : torch.Tensor
+        Camera-space XYZ coordinates (V, 3) in mesh units. Positive axes
+        point right, down and away from the camera. Column 2 supplies the
+        depth required by the visibility functions.
+    uv : torch.Tensor
+        Full-frame pixel coordinates (V, 2). Invalid vertices and those
+        at or behind the camera plane receive NaN coordinates. Finite
+        off-screen projections are retained for the visibility filter.
+
+    Notes
+    -----
+    Both outputs preserve vertex order and gradients for valid geometry.
+    Recompute the root and vertices together whenever shape or pose changes.
+    For an unscaled crop, subtract its top-left pixel from uv and use the
+    crop dimensions for visibility. Cropping leaves camera XYZ unchanged.
+    """
+    if vertices.ndim != 2 or vertices.shape[1] != 3 or not vertices.is_floating_point():
+        raise ValueError('Expected floating-point vertices shaped (V, 3).')
+
+    if translation is None:
+        translation = vertices.new_tensor(camera.translation)
+
+    for name, vector in (('root', root), ('translation', translation)):
+        if (vector.shape != (3,) or vector.device != vertices.device
+                or vector.dtype != vertices.dtype):
+            raise ValueError(
+                f'Expected {name} shaped (3,) with vertex dtype and device.')
+
+    # Place the posed root exactly at the requested camera position.
+    # Subtracting it first cancels its original displacement in Anny space.
+    # Only the axis convention changes here. Reapplying the root rotation
+    # would rotate the already posed mannequin a second time.
+    x, y, z = (vertices - root).unbind(dim=-1)
+    camera_vertices = torch.stack((x, -z, y), dim=-1) + translation
+
+    # Replace invalid operands BEFORE division. Masking the result alone
+    # could leave a division by zero in the backward pass.
+    depth = camera_vertices[:, 2:3]
+    valid = torch.isfinite(camera_vertices).all(
+        dim=1, keepdim=True) & (depth > 0)
+    xy = torch.where(valid, camera_vertices[:, :2], 0.)
+    safe_depth = torch.where(valid, depth, 1.)
+
+    # Pinhole projection maps X/Z and Y/Z to full-frame pixel coordinates.
+    focal = vertices.new_tensor((camera.fx, camera.fy))
+    center = vertices.new_tensor((camera.cx, camera.cy))
+    uv = (xy / safe_depth) * focal + center
+
+    return camera_vertices, uv.masked_fill(~valid, float('nan'))
+
+
+def _activation_resolution(label: str) -> float:
+    """Unlock skeletal lengths before circumferences and smaller surface details."""
+    if label in _SKELETON_CHANGES:
+        return 32
+    if label.startswith(('measure-', 'torso-scale-', 'hip-scale-')):
+        return 64
+    if label.startswith(('torso-', 'breast-', 'buttocks-', 'stomach-', 'pelvis-')):
+        return 128
+    if label.startswith(('l-upperarm-', 'r-upperarm-', 'l-lowerarm-', 'r-lowerarm-',
+                         'l-upperleg-', 'r-upperleg-', 'l-lowerleg-', 'r-lowerleg-')):
+        return 256
+
+    # Preserve unsupported and fine facial modifiers at their initial values.
+    return float('inf')
+
+
+@torch.enable_grad()
+def fit_body(
+    model: Anny,
+    initial_body: AnnyBody,
+    visibility_grid: VisibilityGrid,
+    pointmap_pyramid: tuple[PointmapLevel, ...],
+    *,
+    max_iterations: int = 40,
+    patience: int = 6,
+    learning_rate: float = 0.01,
+) -> AnnyBody:
+    """
+    Refine an initialized body against a fixed multiresolution XYZ surface.
+
+    Parameters
+    ----------
+    model : Anny
+        Standard Anny rig with local-bone poses. Its weights are never
+        optimized. All fitting tensors use the model device and dtype.
+    initial_body : AnnyBody
+        Initial proportions, local rotation vectors and camera placement.
+        The camera intrinsics remain fixed. No landmarks enter the loss.
+    visibility_grid : VisibilityGrid
+        Full-frame grid estimated once from the initial projection.
+        Visible vertex membership is recomputed at every evaluation.
+    pointmap_pyramid : tuple of PointmapLevel
+        Nonempty coarse-to-fine levels from build_pointmap_pyramid.
+        Samples must already use the camera axes, origin and mesh units.
+    max_iterations : int, optional
+        Maximum Adam updates per level. Evaluate the final update too.
+    patience : int, optional
+        Stop a level after this many evaluations without a relative
+        objective improvement of at least 0.1 percent.
+    learning_rate : float, optional
+        Initial Adam step for dimensionless shape coefficients, rotation
+        vectors in radians and translation relative to the cloud extent.
+        The step decreases with increasing grid resolution.
+
+    Returns
+    -------
+    AnnyBody
+        Independent serializable body from the best evaluation at the last
+        level. Each level starts from the best state of the previous one.
+
+    Notes
+    -----
+    Optimize root position, root orientation, spine and major limb joints
+    first. Unlock body phenotypes and skeletal changes at resolution 32,
+    then circumferences and local shape details at 64, 128 and 256.
+    Age, ancestry, facial detail and unselected bones remain fixed.
+
+    Divide squared Chamfer distances by squared cloud extent to make the
+    regularization weights independent of length units. Weak quadratic
+    priors discourage excessive shape and joint changes. Bound non-root
+    rotation-vector corrections to 0.6 radians around the initial values.
+    This trust region is heuristic and does not enforce anatomical hinges.
+    Advance when the bidirectional RMS error falls below half a voxel,
+    the objective plateaus, or the iteration budget runs out.
+    """
+    camera = initial_body.camera
+    if model.pose_parameterization != 'local-bone':
+        raise ValueError('Expected local-bone pose parameters.')
+
+    if (camera.width, camera.height) != (visibility_grid.width, visibility_grid.height):
+        raise ValueError(
+            'Visibility grid must use full-frame camera dimensions.')
+
+    if not pointmap_pyramid or any(
+        b.resolution <= a.resolution for a, b in zip(pointmap_pyramid, pointmap_pyramid[1:])
+    ):
+        raise ValueError('Expected a nonempty coarse-to-fine pyramid.')
+
+    if max_iterations < 1 or patience < 1 or not 0 < learning_rate < float('inf'):
+        raise ValueError('Expected positive optimizer settings.')
+
+    initial_body.anthropometry.validate(model)
+    initial_body.pose.validate(model)
+    shape = initial_body.anthropometry
+    bones = model.bone_labels
+    root = bones.index('root')
+    phenotypes = model.phenotype_labels
+    changes = model.local_change_labels
+    extent = pointmap_pyramid[0].cell_size * pointmap_pyramid[0].resolution
+
+    def tensor(values):
+        return torch.tensor(values, device=model.device, dtype=model.dtype)
+
+    p0 = tensor([shape.phenotypes.get(k, .5) for k in phenotypes])
+    c0 = tensor([shape.local_changes.get(k, 0.) for k in changes])
+    r0 = tensor([initial_body.pose.rotations.get(k, (0., 0., 0.))
+                for k in bones])
+    t0 = tensor(camera.translation)
+    # Optimize increments only. Inactive entries have zero gradient and
+    # each level starts with fresh Adam moments to avoid stale momentum.
+    dp, dc, dr, dt = params = [
+        torch.zeros_like(base, requires_grad=True) for base in (p0, c0, r0, t0)
+    ]
+    joints = tensor([k.startswith(('spine', 'upperarm01.', 'lowerarm01.',
+                                   'upperleg01.', 'lowerleg01.')) for k in bones])[:, None]
+    movable = joints.clone()
+    movable[root] = 1.
+    base_pose = torch.eye(4, device=model.device,
+                          dtype=model.dtype).repeat(1, len(bones), 1, 1)
+    for level in pointmap_pyramid:
+        match = LocalChamfer(level, t0)
+        res = level.resolution
+        active_p = tensor([res >= 32 and k in ('gender', 'weight', 'muscle', 'height', 'proportions')
+                           or res >= 128 and k in ('cupsize', 'firmness') for k in phenotypes])
+        active_c = tensor([res >= _activation_resolution(k) for k in changes])
+        optimizer = torch.optim.Adam(
+            params, lr=learning_rate * min(1., 32 / res))
+        best = checkpoint = float('inf')
+        stale = 0
+
+        for step in range(max_iterations + 1):
+            # Keep tensors connected to autograd all the way through skinning.
+            # The serializable AnnyPose conversion would rebuild detached values.
+            pose = base_pose.clone()
+            pose[0, :, :3, :3] = roma.rotvec_to_rotmat(r0 + movable * dr)
+            output = model(
+                phenotype_kwargs=(p0 + active_p * dp)[None],
+                local_changes_kwargs=(c0 + active_c * dc)[None],
+                pose_parameters=pose,
+            )
+            xyz, uv = project_vertices(
+                output['vertices'][0], output['bone_poses'][0, root, :3, 3],
+                camera, translation=t0 + extent * dt,
+            )
+            visible = select_visible_vertices(uv, xyz[:, 2], visibility_grid)
+            surface = xyz[visible]
+
+            if not len(surface):
+                if step:
+                    break
+                raise ValueError('Initial mesh has no visible vertices.')
+
+            geometry = match(surface)
+            # Sum increments so adding inactive coefficients cannot dilute
+            # regularization. Root rotation and translation are unconstrained.
+            prior = 1e-4 * (dp.square().sum() + dc.square().sum())
+            prior = prior + 1e-5 * (joints * dr).square().sum()
+            loss = geometry / extent ** 2 + prior
+            value, error = torch.stack((loss, geometry)).detach().tolist()
+
+            if not np.isfinite(value):
+                raise FloatingPointError('Nonfinite Anny fitting objective.')
+
+            if value < best:
+                best = value
+                saved = [p.detach().clone() for p in params]
+
+            if value < checkpoint * .999:
+                stale = 0
+                checkpoint = value
+            else:
+                stale += 1
+
+            # Chamfer sums two means. Compare their average with the
+            # squared half-cell threshold after at least one update.
+            if step == max_iterations or stale >= patience or (step and error <= .5 * level.cell_size ** 2):
+                break
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward(inputs=params)
+            torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
+            optimizer.step()
+
+            # Enforce parameter bounds after each optimization step.
+            #
+            # Anthropometric coefficients must remain within the ranges
+            # supported by Anny: [0, 1] for phenotypes and [-1, 1] for
+            # local changes.
+            #
+            # Limit the magnitude of each joint's cumulative rotation-vector
+            # correction relative to the initial MediaPipe-based pose to
+            # 0.6 radians (approximately 34.4 degrees).
+            #
+            # This heuristic assumes that the initial pose is reasonably
+            # close to the observed pose. It prevents the optimizer from
+            # introducing excessive joint rotations to compensate for
+            # ambiguous surface correspondences, occlusions or inaccurate
+            # pointmap observations.
+            #
+            # The limit applies independently to each active joint across
+            # all optimization levels. The global root rotation remains
+            # unrestricted.
+            #
+            # This is a geometric constraint on rotation-vector increments
+            # and does not enforce physiological joint limits.
+            #
+            # Apply these corrections outside the computational graph,
+            # since they project the updated parameters back into their
+            # admissible ranges before the next optimization step.
+            with torch.no_grad():
+                dp.clamp_(-p0, 1. - p0)
+                dc.clamp_(-1. - c0, 1. - c0)
+
+                norm = dr.norm(dim=1, keepdim=True)
+                dr.div_(torch.maximum(
+                    torch.ones_like(norm),
+                    joints * norm / _MAX_JOINT_ROTATION_CORRECTION,
+                ))
+
+        with torch.no_grad():
+            for param, previous in zip(params, saved):
+                param.copy_(previous)
+
+    return AnnyBody(
+        AnnyAnthropometry(
+            dict(zip(phenotypes, (p0 + dp).detach().tolist())),
+            dict(zip(changes, (c0 + dc).detach().tolist())),
+        ),
+        AnnyPose(dict(zip(bones, map(tuple, (r0 + dr).detach().tolist())))),
+        replace(camera, translation=tuple(
+            (t0 + extent * dt).detach().tolist())),
+    )

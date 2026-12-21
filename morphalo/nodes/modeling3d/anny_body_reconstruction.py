@@ -19,7 +19,8 @@ from morphalo.nodes.common.config_resolve import (SpecInput, resolve_dtype,
 from morphalo.nodes.common.device import is_cuda_device
 from morphalo.nodes.common.io import load_init_image, write_json_sidecar
 from morphalo.nodes.modeling3d.utils.anny_body_fitting import (
-    calibrate_raw_skeleton, estimate_initial_camera, estimate_initial_pose, prepare_raw_skeleton)
+    calibrate_raw_skeleton, estimate_initial_camera, estimate_initial_pose,
+    prepare_raw_skeleton, project_vertices)
 from morphalo.nodes.modeling3d.utils.anny_model import AnnyBody, Modifiers
 from morphalo.nodes.preprocess.utils.geometry import expand_clip_bbox
 from morphalo.nodes.preprocess.utils.sapiens2_seg import (
@@ -487,15 +488,16 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 neutral_bone_poses=neutral_bone_poses,
             )
 
-
             # Locate the hip midpoint relative to the posed root without
             # evaluating the skinned mesh again.
             with torch.no_grad():
                 _, posed = anny_model.get_bone_transforms(
-                    initial_pose.to_pose_parameters(anny_model), rest_bone_poses,
+                    initial_pose.to_pose_parameters(
+                        anny_model), rest_bone_poses,
                 )
                 labels = anny_model.bone_labels
-                hips = [labels.index(f'upperleg01.{side}') for side in ('L', 'R')]
+                hips = [labels.index(f'upperleg01.{side}')
+                        for side in ('L', 'R')]
                 heads = posed[0, :, :3, 3]
                 offset = heads[hips].mean(0) - heads[labels.index('root')]
 
@@ -506,7 +508,31 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 anny_to_mp_scale=anny_to_mp_scale,
                 root_to_hips=offset.cpu().numpy(),
             )
-            initial_body = AnnyBody(initial_anthropometry, initial_pose, initial_camera)
+            initial_body = AnnyBody(
+                anthropometry=initial_anthropometry,
+                pose=initial_pose,
+                camera=initial_camera
+            )
+
+            # Generate the initial posed mesh and place it in camera space.
+            # Gradients are unnecessary during initialization. The mesh
+            # will be regenerated with trainable parameters during fitting.
+            with torch.no_grad():
+                output = anny_model(
+                    **initial_body.to_model_kwargs(anny_model)
+                )
+
+                vertices = output['vertices'][0]
+
+                root = output['bone_poses'][
+                    0, anny_model.bone_labels.index('root'), :3, 3
+                ]
+
+                camera_vertices, uv = project_vertices(
+                    vertices,
+                    root,
+                    initial_camera,
+                )
 
             # Extract the observed silhouette and visible 3D surface.
             subject_mask, pointmap = _extract_surface_observations(
