@@ -18,18 +18,21 @@ with fitted_overlay first, then check fitted_side for depth errors.
 from pathlib import Path
 
 from morphalo.dag import DAG
-from morphalo.nodes.modeling3d.anny_body_reconstruction import AnnyBodyReconstruction
+from morphalo.nodes import FileImage
+from morphalo.nodes.modeling3d.anny_body_reconstruction import \
+    AnnyBodyReconstruction
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET_IMG = '~/images/init_img_4.png'
+SOURCE_VIEWS = '~/images/xxx_40.jpg'
 
 with DAG(
     name='anny_body_reconstruction',
     out_dir=ROOT / 'outputs' / 'anny_body_reconstruction',
 ):
+    references = FileImage(name='references', path=SOURCE_VIEWS)
+
     body = AnnyBodyReconstruction(
         name='body',
-        path=TARGET_IMG,
         spec={
             'model': {
                 'device': 'cuda',
@@ -41,3 +44,5 @@ with DAG(
             'debug': {'save_debug': True},
         },
     )
+
+    references >> body
