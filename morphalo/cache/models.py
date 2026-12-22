@@ -1800,3 +1800,30 @@ def get_anny_model(
         ModelCache.put(key, model)
 
     return model
+
+
+def get_anny_keypoints_regressor(*, device: str = 'cpu', dtype: torch.dtype = torch.float32):
+    """
+    Return the COCO regressor for Morphalo's cached Anny topology.
+
+    Parameters
+    ----------
+    device, dtype : str, torch.dtype
+        Match the model whose posed vertices will be regressed.
+
+    Returns
+    -------
+    anny.keypoints.KeypointsRegressor
+        Fixed weights shared across sources. Calling the module on a model
+        output preserves gradients to the vertices, pose and body shape.
+    """
+    from anny.keypoints import KeypointsRegressor
+
+    key = CacheKey(kind='anny_keypoints', ref='anny-coco',
+                   device=device, dtype=dtype_key(dtype))
+    regressor = ModelCache.get(key)
+    if regressor is None:
+        model = get_anny_model(device=device, dtype=dtype)
+        regressor = KeypointsRegressor.coco(model).eval()
+        ModelCache.put(key, regressor)
+    return regressor

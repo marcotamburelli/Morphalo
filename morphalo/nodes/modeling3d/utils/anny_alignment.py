@@ -41,6 +41,7 @@ def align_surfaces(
     *,
     initial_camera: AnnyCamera,
     bbox: tuple[int, int, int, int],
+    torso_xy: np.ndarray | None = None,
 ) -> SurfaceAlignment:
     """
     Register the preliminary visible mesh to a dense camera-space pointmap.
@@ -57,6 +58,11 @@ def align_surfaces(
         Both surfaces use X right, Y down and Z forward.
     initial_camera : AnnyCamera
         Landmark camera used for the supplied projection.
+    torso_xy : np.ndarray, optional
+        Crop-local shoulders and hips in perimeter order (4, 2). When
+        supplied, the projection must already use the pointmap intrinsics.
+        Preserve the root and estimate scale from paired depths. Omit for
+        legacy callers with two different cameras.
     bbox : tuple of int
         Exclusive full-frame crop bounds (left, top, right, bottom).
 
@@ -81,12 +87,8 @@ def align_surfaces(
     be recovered from a single silhouette. Occlusion or a large pose error
     can bias this estimate even if the rectangle is densely populated.
     """
-    camera = estimate_pointmap_camera(
-        pointmap, subject_mask, initial_camera=initial_camera, bbox=bbox,
-    )
-    # Keep the original projection until the comparison is complete.
-    # Only UV moves into the crop. Perspective interpolation recovers
-    # camera XYZ at the nearest triangle, including between mesh vertices.
+    # Rasterize inter-vertex samples in crop pixels while retaining
+    # XYZ in the original camera frame.
     valid = np.isfinite(uv).all(1) & np.isfinite(xyz).all(1) & (xyz[:, 2] > 0)
     depth, surface = rasterize_mesh(
         uv - np.asarray(bbox[:2]), xyz[:, 2], faces[valid[faces].all(1)],
@@ -100,6 +102,60 @@ def align_surfaces(
             'The preliminary mannequin and subject do not overlap.'
         )
 
+    if torso_xy is not None:
+        corners = np.asarray(torso_xy, dtype=float)
+
+        if corners.shape != (4, 2) or not np.isfinite(corners).all():
+            raise ValueError('Expected four finite torso landmarks.')
+
+        center = corners.mean(0)
+        corners = center + .85 * (corners - center)
+        region = np.zeros(common.shape, dtype=np.uint8)
+        cv2.fillPoly(region, [np.rint(corners).astype(np.int32)], 1)
+        use = common & (region != 0)
+        method = 'torso'
+
+        if use.sum() < 16 or cv2.contourArea(corners.astype(np.float32)) < 16:
+            # In profile both shoulders may project onto the same pixel.
+            # Sample a narrow band along the torso instead of including hair.
+            region.fill(0)
+            top, bottom = corners.reshape(2, 2, 2).mean(1)
+            width = max(3, round(.15 * np.linalg.norm(top - bottom)))
+            cv2.line(
+                region,
+                tuple(np.rint(top).astype(int)),
+                tuple(np.rint(bottom).astype(int)),
+                1,
+                width
+            )
+            use = common & (region != 0)
+            method = 'torso_band'
+
+        if use.sum() < 16:
+            raise ValueError('Insufficient torso overlap for depth alignment.')
+
+        # A common pixel denotes the same camera ray. Scaling all XYZ
+        # coordinates by its depth ratio leaves the projected pixel fixed.
+        scale = float(np.median(depth[use] / pointmap[use, 2]))
+        residual = surface[use] - pointmap[use] * scale
+
+        return SurfaceAlignment(initial_camera, scale, {
+            'region': (corners + bbox[:2]).tolist(),
+            'method': method,
+            'pixel_count': int(use.sum()),
+            'scale': scale,
+            'intrinsics': {k: getattr(initial_camera, k) for k in ('fx', 'fy', 'cx', 'cy')},
+            'translation': list(initial_camera.translation),
+            'pivot': np.median(surface[use], axis=0).tolist(),
+            'median_pair_distance': float(np.median(np.linalg.norm(residual, axis=1))),
+        })
+
+    camera = estimate_pointmap_camera(
+        pointmap,
+        subject_mask,
+        initial_camera=initial_camera,
+        bbox=bbox,
+    )
     rect = largest_inscribed_rectangle(common)
     corners = np.asarray(rect.corners)
     region = np.zeros(common.shape, dtype=np.uint8)

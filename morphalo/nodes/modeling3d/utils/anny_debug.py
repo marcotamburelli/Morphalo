@@ -181,10 +181,9 @@ def save_source_debug(directory: Path, prefix, rgb, bbox, landmarks, pointmap,
         canvas[y1:y2, x1:x2] = view[..., None] if view.ndim == 2 else view
         save(name, canvas)
 
-    # The rectangle belongs to the old projection. Draw it separately
-    # so it cannot be confused with a post-registration correspondence.
+    # Outline the torso samples used to estimate relative depth.
     comparison = rgb.copy()
-    corners = np.rint(alignment.diagnostics['rectangle']).astype(np.int32)
+    corners = np.rint(alignment.diagnostics['region']).astype(np.int32)
     good = np.isfinite(preliminary_uv).all(1)
     from morphalo.nodes.rendering.rasterize import rasterize_mask
     silhouette = rasterize_mask(preliminary_uv, faces[good[faces].all(1)], shape)
@@ -244,13 +243,10 @@ def save_source_debug(directory: Path, prefix, rgb, bbox, landmarks, pointmap,
     save('fitted_pose', _draw_anny_skeleton(render, joints))
     save('fitted_overlay', _overlay(rgb, render, depth))
 
-    # Rotate +90 degrees about camera Y through the fitted root.
-    pivot = np.asarray(camera.translation)
-    side = (xyz - pivot)[:, [2, 1, 0]] * [1., 1., -1.] + pivot
-    uv = np.full((len(side), 2), np.nan)
-    front = side[:, 2] > 0
-    uv[front] = (side[front, :2] / side[front, 2:] * [camera.fx, camera.fy]
-                 + [camera.cx, camera.cy])
-    save('fitted_side', render_mesh(side, uv, faces, shape)[0])
+    # Reuse the pre-fit pivot. Rotating about the new root would turn a
+    # change of pivot into an apparent change in camera depth.
+    side = rotate(xyz)
+    side_render = render_mesh(side, project(side), faces, shape)[0]
+    save('fitted_side', side_render)
 
     return paths

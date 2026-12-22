@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from morphalo.cache.models import (get_anny_model,
+from morphalo.cache.models import (get_anny_keypoints_regressor, get_anny_model,
                                    get_mediapipe_pose_landmarker,
                                    get_sapiens2_pointmap_estimator, get_yolo)
 from morphalo.core.cuda_mem import CudaPostRunMixin
@@ -21,8 +21,9 @@ from morphalo.nodes.common.io import load_init_image, write_json_sidecar
 from morphalo.nodes.modeling3d.utils.anny_alignment import align_surfaces
 from morphalo.nodes.modeling3d.utils.anny_body_fitting import (
     calibrate_raw_skeleton, estimate_initial_camera, estimate_initial_pose,
-    fit_body, prepare_raw_skeleton, project_vertices)
+    estimate_pointmap_camera, fit_body, prepare_raw_skeleton, project_vertices)
 from morphalo.nodes.modeling3d.utils.anny_model import AnnyAnthropometry, AnnyBody
+from morphalo.nodes.modeling3d.utils.anny_skeleton_fitting import fit_skeleton
 from morphalo.nodes.modeling3d.utils.pointmap_pyramid import (
     build_pointmap_pyramid, sample_pointmap)
 from morphalo.nodes.modeling3d.utils.voxel_visibility import (
@@ -429,6 +430,8 @@ def _reconstruct_body(
     subject_mask: np.ndarray,
     *,
     bbox: tuple[int, int, int, int],
+    landmarks: PoseLandmarksResult,
+    anny_to_mp_scale: float,
     debug_view: dict | None = None,
 ) -> AnnyBody:
     """
@@ -448,6 +451,8 @@ def _reconstruct_body(
 
     bbox : tuple of int
         Exclusive bounds of the observed crop in the original frame.
+    landmarks, anny_to_mp_scale : PoseLandmarksResult, float
+        Paired pose observations and world units per Anny unit.
     debug_view : dict, optional
         Optional output dictionary. Its initial entry receives the
         projected geometry used for the first visibility selection.
@@ -463,20 +468,28 @@ def _reconstruct_body(
     The crop only selects observed pixels. Its offset must never be
     added to the three-dimensional point coordinates.
     """
+    # The analytic pose seeds the differentiable fit. Only the resulting
+    # body and calibrated camera are passed to surface optimization.
+    initial_body = fit_skeleton(
+        model, get_anny_keypoints_regressor(device=str(model.device), dtype=model.dtype),
+        initial_body, landmarks, bbox=bbox, anny_to_mp_scale=anny_to_mp_scale,
+        diagnostics=debug_view.setdefault('skeleton', {}) if debug_view is not None else None,
+    )
     camera = initial_body.camera
+
     with torch.no_grad():
         output = model(**initial_body.to_model_kwargs(model))
         root = output['bone_poses'][0, model.bone_labels.index('root'), :3, 3]
 
         xyz, uv = project_vertices(output['vertices'][0], root, camera)
 
-        # Register using the preliminary projection before changing focal
-        # lengths. Reuse the posed mesh because registration is rigid on
-        # the Anny side and only the observed pointmap changes units.
+        # The torso limits depth matching to the same anatomical region.
+        # Both sets of rays already use the observation intrinsics.
         alignment = align_surfaces(
             xyz.cpu().numpy(), uv.cpu().numpy(),
             model.get_triangular_faces().cpu().numpy(), pointmap, subject_mask,
             initial_camera=camera, bbox=bbox,
+            torso_xy=landmarks.xy[[11, 12, 24, 23]],
         )
 
         if debug_view is not None:
@@ -549,7 +562,7 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
     The initial visibility view shows selected vertices in green, possible
     occlusions in red and missing raster depth in orange. Pointmap views
     show relative depth (near is bright) and shaded surface normals.
-    The comparison rectangle uses the original landmark projection.
+    The comparison polygon covers the torso after skeletal fitting.
     The front and side alignment views overlay the scaled observation
     in turquoise on the aligned mannequin before optimization.
     The fitted render, both overlays and the rotated side view precede
@@ -687,8 +700,19 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 heads = posed[0, :, :3, 3]
                 offset = heads[hips].mean(0) - heads[labels.index('root')]
 
+            # Extract the observed silhouette and visible 3D surface.
+            subject_mask, pointmap = _extract_surface_observations(
+                crop_rgb,
+                cfg=cfg,
+                node_id=node_id,
+            )
+
+            intrinsics = estimate_pointmap_camera(
+                pointmap, subject_mask, image_size=image.size, bbox=bbox,
+            )
             initial_camera = estimate_initial_camera(
                 landmarks,
+                intrinsics=intrinsics,
                 image_size=image.size,
                 bbox=bbox,
                 anny_to_mp_scale=anny_to_mp_scale,
@@ -700,13 +724,6 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 camera=initial_camera
             )
 
-            # Extract the observed silhouette and visible 3D surface.
-            subject_mask, pointmap = _extract_surface_observations(
-                crop_rgb,
-                cfg=cfg,
-                node_id=node_id,
-            )
-
             debug_view = {} if cfg.save_debug else None
 
             fitted_bodies.append(_reconstruct_body(
@@ -715,6 +732,8 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 pointmap=pointmap,
                 subject_mask=subject_mask,
                 bbox=bbox,
+                landmarks=landmarks,
+                anny_to_mp_scale=anny_to_mp_scale,
                 debug_view=debug_view,
             ))
 
@@ -739,6 +758,7 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 debug_views.append({
                     'image': str(path),
                     'bbox': list(map(int, bbox)),
+                    'skeleton': debug_view['skeleton'],
                     'alignment': debug_view['alignment'].diagnostics,
                     'debug': files,
                 })

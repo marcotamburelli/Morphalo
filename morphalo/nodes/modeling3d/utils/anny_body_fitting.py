@@ -1106,6 +1106,7 @@ def estimate_initial_camera(
     anny_to_mp_scale: float,
     root_to_hips: np.ndarray,
     focal_px: float | None = None,
+    intrinsics: AnnyCamera | None = None,
 ) -> AnnyCamera:
     """
     Fit a full-frame pinhole camera to paired MediaPipe 3D and 2D observations.
@@ -1128,11 +1129,14 @@ def estimate_initial_camera(
     focal_px : float, optional
         Known focal length in full-frame pixels. When omitted, estimate
         a shared focal length for both axes if depth variation permits.
+    intrinsics : AnnyCamera, optional
+        Fixed pointmap calibration. Only translation is estimated in this
+        mode. The supplied camera must match the full image dimensions.
 
     Returns
     -------
     AnnyCamera
-        Square-pixel camera with principal point at the full-frame centre.
+        Camera with supplied intrinsics or a centred square-pixel estimate.
         Translation places the Anny root in camera coordinates, in mesh units.
 
     Raises
@@ -1187,6 +1191,13 @@ def estimate_initial_camera(
     # Align the coordinate origins explicitly. Cropping translates pixel
     # coordinates only. The focal length stays in full-resolution pixels.
     cx, cy = width / 2., height / 2.
+    focal_xy = np.array([focal, focal])
+    if intrinsics is not None:
+        if focal_px is not None or (intrinsics.width, intrinsics.height) != image_size:
+            raise ValueError('Expected matching intrinsics without a focal override.')
+        cx, cy = intrinsics.cx, intrinsics.cy
+        focal_xy = np.array([intrinsics.fx, intrinsics.fy])
+        focal = focal_xy.mean()
     pixels = uv[use] + [x1 - cx, y1 - cy]
     points = (xyz[use] - xyz[6:8].mean(0)) / anny_to_mp_scale
     xy, z = points[:, :2], points[:, 2]
@@ -1214,7 +1225,7 @@ def estimate_initial_camera(
         focal / magnification - np.average(z, weights=w),
         depth_floor * 1.1
     )
-    fit_focal = focal_px is None and np.ptp(z) > 0.03 * depth
+    fit_focal = intrinsics is None and focal_px is None and np.ptp(z) > 0.03 * depth
     start = [*(mean_uv / magnification - mean_xy), depth]
     lower = [-np.inf, -np.inf, depth_floor]
     upper = [np.inf, np.inf, np.inf]
@@ -1229,7 +1240,7 @@ def estimate_initial_camera(
     def residual(params: np.ndarray) -> np.ndarray:
         # Prevent individual joints with poor 2D/3D agreement from
         # dominating the fit. Return one weighted residual per pixel axis.
-        f = params[3] if fit_focal else focal
+        f = params[3] if fit_focal else focal_xy
         projected = f * (xy + params[:2]) / (z + params[2])[:, None]
         return ((projected - pixels) * np.sqrt(w[:, None])).ravel()
 
@@ -1278,6 +1289,9 @@ def estimate_initial_camera(
 
     root = hip_midpoint_camera - offset_camera
 
+    if intrinsics is not None:
+        return replace(intrinsics, translation=tuple(root.tolist()))
+
     f = float(result.x[3]) if fit_focal else focal
 
     return AnnyCamera(width, height, f, f, cx, cy, tuple(root.tolist()))
@@ -1287,7 +1301,8 @@ def estimate_pointmap_camera(
     pointmap: np.ndarray,
     subject_mask: np.ndarray,
     *,
-    initial_camera: AnnyCamera,
+    initial_camera: AnnyCamera | None = None,
+    image_size: tuple[int, int] | None = None,
     bbox: tuple[int, int, int, int],
 ) -> AnnyCamera:
     """
@@ -1302,7 +1317,10 @@ def estimate_pointmap_camera(
     subject_mask : np.ndarray
         Foreground mask of shape (H, W). Only finite foreground points
         with positive depth participate in the regression.
-    initial_camera : AnnyCamera
+    image_size : tuple of int, optional
+        Full-frame width and height when calibrating before root placement.
+        The returned translation is then zero.
+    initial_camera : AnnyCamera, optional
         Supplies the original image size and the preliminary Anny root
         translation. Its focal lengths and principal point are replaced.
     bbox : tuple of int
@@ -1333,6 +1351,12 @@ def estimate_pointmap_camera(
     mask = np.asarray(subject_mask, dtype=bool)
     left, top, right, bottom = bbox
 
+    if initial_camera is None:
+        if image_size is None:
+            raise ValueError('Expected image_size or an initial camera.')
+        initial_camera = AnnyCamera(*image_size, 1., 1., 0., 0., (0., 0., 0.))
+    elif image_size is not None:
+        raise ValueError('Supply only one source of image dimensions.')
     if not (0 <= left < right <= initial_camera.width
             and 0 <= top < bottom <= initial_camera.height
             and mask.shape == (bottom - top, right - left)
@@ -1502,6 +1526,22 @@ def _activation_resolution(label: str) -> float:
     return float('inf')
 
 
+def _active_surface_joint(name: str, resolution: int) -> bool:
+    """Select non-root rotations for one surface fitting level.
+
+    Neck, head, wrists and ankles can compensate for rotations inherited
+    from their parents from the first level. Finger and toe rotations
+    remain at their incoming pose until the voxel grid is fine enough
+    to attempt local refinement. The 128 threshold is heuristic.
+    """
+    if name.startswith(('finger', 'toe')):
+        return resolution >= 128
+    return name == 'head' or name.startswith((
+        'spine', 'neck', 'upperarm01.', 'lowerarm01.', 'wrist.',
+        'upperleg01.', 'lowerleg01.', 'foot.',
+    ))
+
+
 @torch.enable_grad()
 def fit_body(
     model: Anny,
@@ -1548,8 +1588,9 @@ def fit_body(
 
     Notes
     -----
-    Optimize root position, root orientation, spine and major limb joints
-    first. Unlock body phenotypes and skeletal changes at resolution 32,
+    Optimize the root, spine, limbs, neck, head, wrists and ankles from
+    the first level. Enable finger and toe rotations at resolution 128.
+    Unlock body phenotypes and skeletal changes at resolution 32,
     then circumferences and local shape details at 64, 128 and 256.
     Age, ancestry, facial detail and unselected bones remain fixed.
 
@@ -1599,15 +1640,16 @@ def fit_body(
     dp, dc, dr, dt = params = [
         torch.zeros_like(base, requires_grad=True) for base in (p0, c0, r0, t0)
     ]
-    joints = tensor([k.startswith(('spine', 'upperarm01.', 'lowerarm01.',
-                                   'upperleg01.', 'lowerleg01.')) for k in bones])[:, None]
-    movable = joints.clone()
-    movable[root] = 1.
     base_pose = torch.eye(4, device=model.device,
                           dtype=model.dtype).repeat(1, len(bones), 1, 1)
     for level in pointmap_pyramid:
         match = LocalChamfer(level, t0)
         res = level.resolution
+        # The same mask controls gradients, the existing local rotation
+        # prior and the correction bound. Only the root is exempt.
+        joints = tensor([_active_surface_joint(k, res) for k in bones])[:, None]
+        movable = joints.clone()
+        movable[root] = 1.
         active_p = tensor([res >= 32 and k in ('gender', 'weight', 'muscle', 'height', 'proportions')
                            or res >= 128 and k in ('cupsize', 'firmness') for k in phenotypes])
         active_c = tensor([res >= _activation_resolution(k) for k in changes])

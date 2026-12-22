@@ -76,3 +76,17 @@ def test_body_refinement_on_translated_surface():
     assert fitted.camera.fx == camera.fx
     assert fitted.camera.translation[0] > 0.
     assert AnnyBody.from_dict(fitted.to_dict()) == fitted
+
+
+def test_surface_joint_activation():
+    from morphalo.nodes.modeling3d.utils.anny_body_fitting import _active_surface_joint
+
+    for level in (16, 32, 64, 128, 256):
+        for name in ('neck01', 'neck02', 'neck03', 'head', 'wrist.L', 'wrist.R',
+                     'foot.L', 'foot.R', 'spine01', 'upperarm01.L', 'lowerleg01.R'):
+            assert _active_surface_joint(name, level)
+        for name in ('finger1-1.L', 'finger5-3.R', 'toe1-2.R', 'toe5-3.L'):
+            assert _active_surface_joint(name, level) == (level >= 128)
+        # Root mobility is added separately so it remains unregularized.
+        for name in ('root', 'metacarpal1.R', 'upperarm02.L'):
+            assert not _active_surface_joint(name, level)

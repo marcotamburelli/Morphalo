@@ -71,6 +71,9 @@ def test_reconstruction_channels(tmp_path, monkeypatch):
     spec.pop('debug')
     view = result['debug']['source_views'][0]
     assert view['bbox'] == list(bbox)
+    assert view['skeleton']['valid_points'] == 12
+    assert np.isfinite(view['skeleton']['after_px'])
+    assert view['alignment']['method'] == 'torso'
     assert view['alignment']['scale'] == pytest.approx(.5, rel=.05)
     assert set(view['debug']) == {
         'alignment_region', 'alignment_front', 'alignment_side',
@@ -165,7 +168,7 @@ def test_reconstruction_channels(tmp_path, monkeypatch):
     assert 'debug' not in result
     data = torch.load(result['body_params'], map_location='cpu', weights_only=True)
     assert data['pose']['rotations']['root'] == (.1, 0., 0.)
-    assert data['camera']['cx'] == 315
+    assert data['camera']['cx'] == pytest.approx(315, abs=1e-5)
     assert data['camera']['fy'] == 500
     metadata = json.loads(Path(result['metadata']).read_text())
     assert metadata['params']['outputs'] == spec['params']['outputs']
