@@ -5,14 +5,15 @@ Run from the repository root with the same target as the MHR example:
 
     ./bin/run_dag.sh demo.10B_anny_body_reconstruction --dag anny_body_reconstruction
 
-Set TARGET_IMG to a full-body photograph and install the MediaPipe pose
+Set SOURCE_VIEWS to a full-body photograph and install the MediaPipe pose
 task with ./fetch_media_pipe.sh. The reconstruction node handles person
 detection, landmark initialization, surface estimation and fitting.
 
 The outputs/anny_body_reconstruction/body directory contains the fitted
 channels in a .pt file and a JSON sidecar. Follow debug.source_views in
-the sidecar to inspect the nine diagnostic images. Compare initial_overlay
-with fitted_overlay first, then check fitted_side for depth errors.
+the sidecar to inspect the twelve diagnostic images. Check alignment_region,
+alignment_front and alignment_side before comparing initial_overlay
+with fitted_overlay, then check fitted_side for depth errors.
 """
 
 from pathlib import Path

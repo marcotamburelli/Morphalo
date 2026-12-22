@@ -1283,6 +1283,113 @@ def estimate_initial_camera(
     return AnnyCamera(width, height, f, f, cx, cy, tuple(root.tolist()))
 
 
+def estimate_pointmap_camera(
+    pointmap: np.ndarray,
+    subject_mask: np.ndarray,
+    *,
+    initial_camera: AnnyCamera,
+    bbox: tuple[int, int, int, int],
+) -> AnnyCamera:
+    """
+    Estimate full-frame pinhole intrinsics from a cropped XYZ observation.
+
+    Parameters
+    ----------
+    pointmap : np.ndarray
+        Camera-space coordinates of shape (H, W, 3), with X pointing right,
+        Y down and positive Z away from the viewer. The array must already
+        match the original crop resolution after removal of model padding.
+    subject_mask : np.ndarray
+        Foreground mask of shape (H, W). Only finite foreground points
+        with positive depth participate in the regression.
+    initial_camera : AnnyCamera
+        Supplies the original image size and the preliminary Anny root
+        translation. Its focal lengths and principal point are replaced.
+    bbox : tuple of int
+        Crop bounds (left, top, right, bottom) in full-frame pixels,
+        with exclusive right and bottom edges.
+
+    Returns
+    -------
+    AnnyCamera
+        A new camera with independent horizontal and vertical focal lengths
+        and a principal point in full-frame pixels. The root translation is
+        copied unchanged and still needs alignment to the scaled surface.
+
+    Raises
+    ------
+    ValueError
+        If crop geometry is inconsistent, either axis lacks sufficient
+        variation or the estimated focal length is not positive.
+
+    Notes
+    -----
+    Each XYZ sample comes with its observed pixel. Under perspective
+    projection, u = fx * X/Z + cx and v = fy * Y/Z + cy. A uniform change
+    of XYZ units cancels in both ratios, so calibration can precede metric
+    alignment. These equations alone cannot recover the Anny root position.
+    """
+    xyz = np.asarray(pointmap)
+    mask = np.asarray(subject_mask, dtype=bool)
+    left, top, right, bottom = bbox
+
+    if not (0 <= left < right <= initial_camera.width
+            and 0 <= top < bottom <= initial_camera.height
+            and mask.shape == (bottom - top, right - left)
+            and xyz.shape == (*mask.shape, 3)):
+        raise ValueError('Inconsistent pointmap, mask or crop bounds.')
+
+    rows, cols = np.nonzero(
+        mask & np.isfinite(xyz).all(axis=2) & (xyz[..., 2] > 0)
+    )
+
+    if rows.size < 3:
+        raise ValueError('Insufficient valid pointmap observations.')
+
+    # Pixel indices are local to the YOLO crop. Only the pixel coordinates
+    # need the crop offset. XYZ already describes rays from the camera.
+    x, y, z = xyz[rows, cols].astype(np.float64).T
+
+    def fit_axis(ray, pixel):
+        # Initialise from two widely separated groups of pixels. Medians
+        # limit the influence of unreliable XYZ predictions at mask edges.
+        low, high = np.percentile(pixel, [25, 75])
+
+        if low == high:
+            raise ValueError('Insufficient pixel spread for calibration.')
+
+        a, b = pixel <= low, pixel >= high
+        span = np.median(ray[b]) - np.median(ray[a])
+
+        if not np.isfinite(span) or span <= 0:
+            raise ValueError('Degenerate or reversed pointmap axis.')
+
+        focal = (np.median(pixel[b]) - np.median(pixel[a])) / span
+        center = np.median(pixel - focal * ray)
+
+        # Refine the line using inliers. Reject large pixel residuals
+        # before least squares because a near-zero Z can give a single
+        # bad ray enough leverage to dominate the entire regression.
+        for _ in range(3):
+            error = np.abs(focal * ray + center - pixel)
+            keep = error <= max(1., 4.5 * np.median(error))
+            r, p = ray[keep], pixel[keep]
+
+            if r.size < 3 or np.ptp(r) == 0 or np.ptp(p) == 0:
+                raise ValueError('Insufficient pointmap spread among inliers.')
+
+            delta = r - r.mean()
+            focal = np.sum(delta * (p - p.mean())) / np.sum(delta ** 2)
+            center = p.mean() - focal * r.mean()
+
+        return float(focal), float(center)
+
+    fx, cx = fit_axis(x / z, cols + left)
+    fy, cy = fit_axis(y / z, rows + top)
+
+    return replace(initial_camera, fx=fx, fy=fy, cx=cx, cy=cy)
+
+
 def project_vertices(
     vertices: torch.Tensor,
     root: torch.Tensor,

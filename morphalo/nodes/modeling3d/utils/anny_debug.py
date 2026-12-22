@@ -110,9 +110,9 @@ def _overlay(rgb, render, depth):
 
 @torch.no_grad()
 def save_source_debug(directory: Path, prefix, rgb, bbox, landmarks, pointmap,
-                      mask, initial, fitted, model):
+                      mask, initial, fitted, model, alignment, preliminary_uv):
     """
-    Save nine full-frame images before averaging and channel corrections.
+    Save twelve full-frame images before averaging and channel corrections.
 
     Parameters
     ----------
@@ -126,6 +126,9 @@ def save_source_debug(directory: Path, prefix, rgb, bbox, landmarks, pointmap,
         Mesh and visibility selection captured before optimization.
     fitted, model : AnnyBody, Anny
         Per-image fitted parameters and their shared rig.
+    alignment, preliminary_uv : SurfaceAlignment, np.ndarray
+        Pre-fit registration and original landmark-camera projection.
+        The input pointmap is still in its native units.
 
     Returns
     -------
@@ -177,6 +180,53 @@ def save_source_debug(directory: Path, prefix, rgb, bbox, landmarks, pointmap,
         canvas = np.zeros_like(rgb)
         canvas[y1:y2, x1:x2] = view[..., None] if view.ndim == 2 else view
         save(name, canvas)
+
+    # The rectangle belongs to the old projection. Draw it separately
+    # so it cannot be confused with a post-registration correspondence.
+    comparison = rgb.copy()
+    corners = np.rint(alignment.diagnostics['rectangle']).astype(np.int32)
+    good = np.isfinite(preliminary_uv).all(1)
+    from morphalo.nodes.rendering.rasterize import rasterize_mask
+    silhouette = rasterize_mask(preliminary_uv, faces[good[faces].all(1)], shape)
+    for binary, color in ((silhouette, (255, 135, 60)), (mask, (40, 235, 205))):
+        contours, _ = cv2.findContours(binary.astype(np.uint8), cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_SIMPLE)
+        offset = (0, 0) if binary is silhouette else (x1, y1)
+        cv2.drawContours(comparison, contours, -1, color, 2, offset=offset)
+    cv2.polylines(comparison, [corners], True, (255, 255, 255), 2)
+    save('alignment_region', comparison)
+
+    # Reproject both surfaces with the same intrinsics. Drawing the
+    # observation as translucent samples avoids inventing triangles
+    # between disconnected depth layers on the rotated view.
+    camera = alignment.camera
+    pivot = np.asarray(alignment.diagnostics['pivot'])
+    valid = mask.astype(bool) & np.isfinite(pointmap).all(2) & (pointmap[..., 2] > 0)
+    observed = pointmap[valid] * alignment.scale
+
+    def project(points):
+        pixels = np.full((len(points), 2), np.nan)
+        front = points[:, 2] > 0
+        pixels[front] = (points[front, :2] / points[front, 2:]
+                         * [camera.fx, camera.fy] + [camera.cx, camera.cy])
+        return pixels
+
+    def rotate(points):
+        return (points - pivot)[:, [2, 1, 0]] * [1., 1., -1.] + pivot
+
+    def overlay_samples(background, points):
+        pixels = np.rint(project(points))
+        u, v = pixels.T
+        inside = (u >= 0) & (u < shape[1]) & (v >= 0) & (v < shape[0])
+        u, v = pixels[inside].astype(int).T
+        result = background.copy()
+        result[v, u] = .45 * background[v, u] + .55 * np.array([20, 230, 195])
+        return result
+
+    save('alignment_front', overlay_samples(render, observed))
+    side = rotate(initial.xyz)
+    side_render = render_mesh(side, project(side), faces, shape)[0]
+    save('alignment_side', overlay_samples(side_render, rotate(observed)))
 
     output = model(**fitted.to_model_kwargs(model))
     root = output['bone_poses'][0, model.bone_labels.index('root'), :3, 3]

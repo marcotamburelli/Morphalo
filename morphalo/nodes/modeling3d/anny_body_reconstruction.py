@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Union
 
@@ -18,6 +18,7 @@ from morphalo.nodes.common.config_resolve import (SpecInput, resolve_dtype,
                                                   resolve_spec)
 from morphalo.nodes.common.device import is_cuda_device
 from morphalo.nodes.common.io import load_init_image, write_json_sidecar
+from morphalo.nodes.modeling3d.utils.anny_alignment import align_surfaces
 from morphalo.nodes.modeling3d.utils.anny_body_fitting import (
     calibrate_raw_skeleton, estimate_initial_camera, estimate_initial_pose,
     fit_body, prepare_raw_skeleton, project_vertices)
@@ -427,6 +428,7 @@ def _reconstruct_body(
     pointmap: np.ndarray,
     subject_mask: np.ndarray,
     *,
+    bbox: tuple[int, int, int, int],
     debug_view: dict | None = None,
 ) -> AnnyBody:
     """
@@ -439,11 +441,13 @@ def _reconstruct_body(
     initial_body : AnnyBody
         Landmark-based initialization with full-frame camera intrinsics.
     pointmap : np.ndarray
-        Crop-indexed XYZ samples (H, W, 3). Coordinates must already
-        share the camera axes and mesh units used by the mannequin.
+        Crop-indexed XYZ samples (H, W, 3). Camera axes match Anny projection.
+        The uniform conversion to mesh units is estimated here.
     subject_mask : np.ndarray
         Foreground mask (H, W) registered to the same image crop.
 
+    bbox : tuple of int
+        Exclusive bounds of the observed crop in the original frame.
     debug_view : dict, optional
         Optional output dictionary. Its initial entry receives the
         projected geometry used for the first visibility selection.
@@ -463,6 +467,30 @@ def _reconstruct_body(
     with torch.no_grad():
         output = model(**initial_body.to_model_kwargs(model))
         root = output['bone_poses'][0, model.bone_labels.index('root'), :3, 3]
+
+        xyz, uv = project_vertices(output['vertices'][0], root, camera)
+
+        # Register using the preliminary projection before changing focal
+        # lengths. Reuse the posed mesh because registration is rigid on
+        # the Anny side and only the observed pointmap changes units.
+        alignment = align_surfaces(
+            xyz.cpu().numpy(), uv.cpu().numpy(),
+            model.get_triangular_faces().cpu().numpy(), pointmap, subject_mask,
+            initial_camera=camera, bbox=bbox,
+        )
+
+        if debug_view is not None:
+            debug_view['alignment'] = alignment
+            debug_view['preliminary_uv'] = uv.cpu().numpy()
+
+        camera = alignment.camera
+        initial_body = replace(initial_body, camera=camera)
+        subject_mask = (
+            subject_mask.astype(bool)
+            & np.isfinite(pointmap).all(2)
+            & (pointmap[..., 2] > 0)
+        )
+        pointmap = pointmap * alignment.scale
         xyz, uv = project_vertices(output['vertices'][0], root, camera)
         depth = xyz[:, 2]
 
@@ -512,7 +540,7 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
     anthropometry can be requested in that case, with equal weight
     assigned to each view.
 
-    Set debug.save_debug to True to export nine PNGs per input under
+    Set debug.save_debug to True to export twelve PNGs per input under
     debug.source_views in the sidecar. All use the original image size
     and a yellow outline of the actual crop. The preliminary pose shows
     MediaPipe in magenta and weak observations in orange. The fitted
@@ -521,6 +549,9 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
     The initial visibility view shows selected vertices in green, possible
     occlusions in red and missing raster depth in orange. Pointmap views
     show relative depth (near is bright) and shaded surface normals.
+    The comparison rectangle uses the original landmark projection.
+    The front and side alignment views overlay the scaled observation
+    in turquoise on the aligned mannequin before optimization.
     The fitted render, both overlays and the rotated side view precede
     averaging and user changes. No debug images are produced by default.
 
@@ -683,6 +714,7 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 initial_body=initial_body,
                 pointmap=pointmap,
                 subject_mask=subject_mask,
+                bbox=bbox,
                 debug_view=debug_view,
             ))
 
@@ -698,6 +730,8 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                     pointmap=pointmap,
                     mask=subject_mask,
                     initial=debug_view['initial'],
+                    alignment=debug_view['alignment'],
+                    preliminary_uv=debug_view['preliminary_uv'],
                     fitted=fitted_bodies[-1],
                     model=anny_model,
                 )
@@ -705,6 +739,7 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 debug_views.append({
                     'image': str(path),
                     'bbox': list(map(int, bbox)),
+                    'alignment': debug_view['alignment'].diagnostics,
                     'debug': files,
                 })
                 del debug_view

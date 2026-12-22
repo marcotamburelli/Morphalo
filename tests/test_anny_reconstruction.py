@@ -43,13 +43,16 @@ def test_reconstruction_channels(tmp_path, monkeypatch):
 
     vertices = output['vertices'][0].detach().numpy()
     points = (vertices - root)[:, [0, 2, 1]] * [1., -1., 1.] + [0., 0., 3.]
-    pixels = np.rint(640 * points[:, :2] /
-                     points[:, 2:] + [288, 280]).astype(int)
-    pointmap = np.full(crop.shape, np.nan, dtype=np.float32)
-    for i in np.argsort(-points[:, 2]):
-        u, v = pixels[i]
-        if 0 <= u < 600 and 0 <= v < 580:
-            pointmap[v, u] = points[i]
+    # A pointmap covers the visible triangles, including pixels between
+    # vertices. Deliberately change its units to exercise registration.
+    from morphalo.nodes.rendering.rasterize import rasterize_mesh
+    pixels = 640 * points[:, :2] / points[:, 2:] + [288, 280]
+    depth, pointmap = rasterize_mesh(
+        pixels, points[:, 2], model.get_triangular_faces().numpy(),
+        crop.shape[:2], attributes=points, perspective=True,
+    )
+    pointmap[~np.isfinite(depth)] = np.nan
+    pointmap *= 2.
     monkeypatch.setattr(node, '_extract_surface_observations',
                         lambda *a, **kw: (np.isfinite(pointmap[..., 2]), pointmap))
 
@@ -68,7 +71,9 @@ def test_reconstruction_channels(tmp_path, monkeypatch):
     spec.pop('debug')
     view = result['debug']['source_views'][0]
     assert view['bbox'] == list(bbox)
+    assert view['alignment']['scale'] == pytest.approx(.5, rel=.05)
     assert set(view['debug']) == {
+        'alignment_region', 'alignment_front', 'alignment_side',
         'initial_pose', 'initial_visible', 'pointmap', 'pointmap_shaded',
         'initial_overlay', 'fitted', 'fitted_pose', 'fitted_overlay', 'fitted_side',
     }
@@ -99,7 +104,7 @@ def test_reconstruction_channels(tmp_path, monkeypatch):
 
     assert set(saved) == {'pose', 'camera'}
     assert saved['camera']['width'] == 640
-    assert saved['camera']['cx'] == 320
+    assert saved['camera']['cx'] == pytest.approx(320, abs=.01)
     assert np.isfinite(saved['camera']['translation']).all()
     assert 'root' in saved['pose']['rotations']
 
