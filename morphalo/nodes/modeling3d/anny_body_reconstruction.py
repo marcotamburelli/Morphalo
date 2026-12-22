@@ -51,6 +51,7 @@ class Config:
     yolo_confidence: float
     yolo_expansion: float
     outputs: list[OutputParams]
+    save_debug: bool = False
 
 
 @dataclass
@@ -146,7 +147,12 @@ def _read_cfg(spec: dict, node_id: str) -> Config:
             f"'{node_id}': duplicate output channels are not allowed."
         )
 
+    debug = spec.get('debug', {})
+    if not isinstance(debug, dict):
+        raise ValueError(f"'{node_id}': debug must be an object")
+
     return Config(
+        save_debug=bool(debug.get('save_debug', False)),
         device=device,
         dtype=dtype,
         segment_model=segment_model,
@@ -420,6 +426,8 @@ def _reconstruct_body(
     initial_body: AnnyBody,
     pointmap: np.ndarray,
     subject_mask: np.ndarray,
+    *,
+    debug_view: dict | None = None,
 ) -> AnnyBody:
     """
     Prepare fixed geometric observations and fit one initialized mannequin.
@@ -435,6 +443,10 @@ def _reconstruct_body(
         share the camera axes and mesh units used by the mannequin.
     subject_mask : np.ndarray
         Foreground mask (H, W) registered to the same image crop.
+
+    debug_view : dict, optional
+        Optional output dictionary. Its initial entry receives the
+        projected geometry used for the first visibility selection.
 
     Returns
     -------
@@ -462,6 +474,13 @@ def _reconstruct_body(
         )
         visible = select_visible_vertices(uv, depth, grid)
         target_count = int(visible.sum().item())
+
+        if debug_view is not None:
+            from .utils.anny_debug import InitialGeometry
+
+            debug_view['initial'] = InitialGeometry.capture(
+                xyz, uv, visible, grid,
+            )
 
     if not target_count:
         raise ValueError('The initial mannequin has no visible vertices.')
@@ -492,6 +511,18 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
     Multiple images are interpreted as views of one identity. Only
     anthropometry can be requested in that case, with equal weight
     assigned to each view.
+
+    Set debug.save_debug to True to export nine PNGs per input under
+    debug.source_views in the sidecar. All use the original image size
+    and a yellow outline of the actual crop. The preliminary pose shows
+    MediaPipe in magenta and weak observations in orange. The fitted
+    pose shows the final Anny skeleton in cyan. A separate fitted view
+    preserves the same surface without any skeleton overlay.
+    The initial visibility view shows selected vertices in green, possible
+    occlusions in red and missing raster depth in orange. Pointmap views
+    show relative depth (near is bright) and shaded surface normals.
+    The fitted render, both overlays and the rotated side view precede
+    averaging and user changes. No debug images are produced by default.
 
     Each entry in params.outputs accepts a channel name or a dictionary
     with channel and optional changes. Edits apply once after fitting and
@@ -557,8 +588,19 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
         # Calibrate the skeletal response once for all input images.
         calibration = calibrate_raw_skeleton(anny_model)
 
+        out_path = make_node_output_path(
+            out_dir=Path(output_dir),
+            node_id=self.id,
+            ext='pt',
+        )
+
+        debug_views = []
+        if cfg.save_debug:
+            debug_dir = out_path.with_name(out_path.stem + '_debug')
+            debug_dir.mkdir(parents=True, exist_ok=True)
+
         fitted_bodies = []
-        for path in paths:
+        for index, path in enumerate(paths, start=1):
             image = load_init_image(
                 path,
                 apply_exif_orientation=True,
@@ -634,12 +676,38 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 node_id=node_id,
             )
 
+            debug_view = {} if cfg.save_debug else None
+
             fitted_bodies.append(_reconstruct_body(
                 model=anny_model,
                 initial_body=initial_body,
                 pointmap=pointmap,
                 subject_mask=subject_mask,
+                debug_view=debug_view,
             ))
+
+            if debug_view is not None:
+                from .utils.anny_debug import save_source_debug
+
+                files = save_source_debug(
+                    directory=debug_dir,
+                    prefix=f'source_{index}',
+                    rgb=img_rgb,
+                    bbox=bbox,
+                    landmarks=landmarks,
+                    pointmap=pointmap,
+                    mask=subject_mask,
+                    initial=debug_view['initial'],
+                    fitted=fitted_bodies[-1],
+                    model=anny_model,
+                )
+                # Retain paths only. Release image arrays between views.
+                debug_views.append({
+                    'image': str(path),
+                    'bbox': list(map(int, bbox)),
+                    'debug': files,
+                })
+                del debug_view
 
         # Average the observed identity first. Corrections belong to the
         # exported channel and must never feed back into the fitting loop.
@@ -680,12 +748,6 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
 
             channels[name] = channel.to_dict()
 
-        out_path = make_node_output_path(
-            out_dir=Path(output_dir),
-            node_id=self.id,
-            ext='pt',
-        )
-
         torch.save(channels, out_path)
 
         out = {
@@ -718,6 +780,12 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
             out['images'] = [str(p) for p in paths]
         else:
             out['image'] = str(paths[0])
+
+        if cfg.save_debug:
+            out['debug'] = {
+                'debug_directory': str(debug_dir),
+                'source_views': debug_views,
+            }
 
         meta_path = write_json_sidecar(out_path, out)
         out['metadata'] = str(meta_path)

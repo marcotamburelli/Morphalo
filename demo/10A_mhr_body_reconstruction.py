@@ -24,9 +24,9 @@ How to run
 ----------
 Set the input image paths. From the repository root, run:
 
-    ./bin/run_dag.sh demo.10_body_geometry_map --dag body_geometry_map
-    ./bin/run_dag.sh demo.10_body_geometry_map --dag body_geometry_map_dress
-    ./bin/run_dag.sh demo.10_body_geometry_map --dag body_geometry_map_hair
+    ./bin/run_dag.sh demo.10A_mhr_body_reconstruction --dag body_geometry_map
+    ./bin/run_dag.sh demo.10A_mhr_body_reconstruction --dag body_geometry_map_dress
+    ./bin/run_dag.sh demo.10A_mhr_body_reconstruction --dag body_geometry_map_hair
 
 Inputs (local paths)
 --------------------

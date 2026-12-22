@@ -34,7 +34,7 @@ def test_reconstruction_channels(tmp_path, monkeypatch):
     xy = 640 * xyz[:, :2] / xyz[:, 2:] + [320 - 32, 320 - 40]
     landmarks = SimpleNamespace(
         world_xyz=xyz - xyz[23:25].mean(0), xy=xy,
-        visibility=np.ones(33), presence=np.ones(33), valid=np.ones(33, dtype=bool),
+        visibility=np.ones(33), presence=np.ones(33), valid=np.isin(np.arange(33), ids),
     )
     bbox = (32, 40, 632, 620)
     crop = np.zeros((580, 600, 3), dtype=np.uint8)
@@ -57,6 +57,7 @@ def test_reconstruction_channels(tmp_path, monkeypatch):
     Image.new('RGB', (640, 640)).save(path)
     spec = {'model': {'device': 'cpu', 'pose_landmarker_task': 'unused'},
             'params': {'outputs': ['pose', 'camera']}}
+    spec['debug'] = {'save_debug': True}
     with DAG('target_test', out_dir=tmp_path):
         target = node.AnnyBodyReconstruction(
             name='target',
@@ -64,9 +65,30 @@ def test_reconstruction_channels(tmp_path, monkeypatch):
             spec=spec
         )
     result = target.run(tmp_path)
+    spec.pop('debug')
+    view = result['debug']['source_views'][0]
+    assert view['bbox'] == list(bbox)
+    assert set(view['debug']) == {
+        'initial_pose', 'initial_visible', 'pointmap', 'pointmap_shaded',
+        'initial_overlay', 'fitted', 'fitted_pose', 'fitted_overlay', 'fitted_side',
+    }
+    for key, filename in view['debug'].items():
+        assert Path(filename).name == f'source_1_{key}.png'
+        with Image.open(filename) as render:
+            assert render.size == (640, 640)
+            assert render.getpixel(bbox[:2]) == (255, 220, 0)
+            pixels = np.asarray(render)
+            assert pixels[50:600, 50:600].max() > 50
+            if key in ('initial_pose', 'fitted_pose', 'fitted'):
+                # Check that each view has exactly the intended skeleton.
+                pink = np.all(pixels == (255, 65, 205), axis=-1).any()
+                cyan = np.all(pixels == (0, 220, 255), axis=-1).any()
+                assert pink == (key == 'initial_pose')
+                assert cyan == (key == 'fitted_pose')
 
     metadata = json.loads(Path(result['metadata']).read_text())
 
+    assert metadata['debug'] == result['debug']
     assert metadata['body_params'] == result['body_params']
 
     saved = torch.load(
@@ -122,6 +144,7 @@ def test_reconstruction_channels(tmp_path, monkeypatch):
         corrected = node.AnnyBodyReconstruction(
             name='corrected', path=[path, path], spec=spec)
     result = corrected.run(tmp_path)
+    assert 'debug' not in result
     data = torch.load(result['body_params'], map_location='cpu', weights_only=True)
     assert data['anthropometry']['phenotypes']['weight'] == pytest.approx(.7)
     assert data['anthropometry']['local_changes']['hip-scale-horiz-incr'] == .1
@@ -134,6 +157,7 @@ def test_reconstruction_channels(tmp_path, monkeypatch):
     with DAG('corrected_target', out_dir=tmp_path):
         target = node.AnnyBodyReconstruction(name='edited', path=path, spec=spec)
     result = target.run(tmp_path)
+    assert 'debug' not in result
     data = torch.load(result['body_params'], map_location='cpu', weights_only=True)
     assert data['pose']['rotations']['root'] == (.1, 0., 0.)
     assert data['camera']['cx'] == 315
@@ -174,3 +198,18 @@ def test_local_rotation_order_and_camera_offsets():
 def test_bad_changes_structure(channel, changes):
     with pytest.raises(ValueError, match='changes'):
         node._read_output({'channel': channel, 'changes': changes}, 'example')
+
+
+def test_dense_pointmap_debug():
+    from morphalo.nodes.modeling3d.utils.anny_debug import _pointmap_views
+
+    y, x = np.indices((30, 40))
+    points = np.stack((x * .01, y * .01, np.where(x < 20, 2., 3.)), axis=-1)
+    mask = y > 0
+    points[2, 2] = np.nan
+    depth, shaded = _pointmap_views(points, mask)
+    assert depth[5, 5] > depth[5, 25]
+    assert not shaded[0].any() and not shaded[2, 2].any()
+    assert not depth[0].any() and depth[2, 2] == 0
+    np.testing.assert_array_equal(shaded[5, 5], shaded[5, 25])
+    assert shaded[5, 19].max() < shaded[5, 5].min()
