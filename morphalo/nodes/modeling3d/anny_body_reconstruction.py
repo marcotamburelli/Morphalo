@@ -377,7 +377,7 @@ def _extract_surface_observations(
     processor, model = get_sapiens2_pointmap_estimator(
         model_id=cfg.point_map_model,
         device=cfg.device,
-        dtype=cfg.dtype,
+        dtype=torch.float32,
     )
 
     model_dtype = next(model.parameters()).dtype
@@ -471,9 +471,18 @@ def _reconstruct_body(
     # The analytic pose seeds the differentiable fit. Only the resulting
     # body and calibrated camera are passed to surface optimization.
     initial_body = fit_skeleton(
-        model, get_anny_keypoints_regressor(device=str(model.device), dtype=model.dtype),
-        initial_body, landmarks, bbox=bbox, anny_to_mp_scale=anny_to_mp_scale,
-        diagnostics=debug_view.setdefault('skeleton', {}) if debug_view is not None else None,
+        model,
+        get_anny_keypoints_regressor(
+            device=str(model.device),
+            dtype=model.dtype
+        ),
+        initial_body,
+        landmarks,
+        bbox=bbox,
+        anny_to_mp_scale=anny_to_mp_scale,
+        diagnostics=debug_view.setdefault('skeleton', {})
+        if debug_view is not None
+        else None,
     )
     camera = initial_body.camera
 
@@ -526,10 +535,13 @@ def _reconstruct_body(
     if not target_count:
         raise ValueError('The initial mannequin has no visible vertices.')
 
-    # Match sampling densities once, keeping the observed surface fixed
-    # even when the number of visible mannequin vertices changes.
-    samples = sample_pointmap(pointmap, subject_mask,
-                              target_count=target_count)
+    # Freeze samples and cell membership. The optimizer stretches their
+    # depths and grid together without rebuilding the sparse index.
+    samples = sample_pointmap(
+        pointmap,
+        subject_mask,
+        target_count=target_count
+    )
     pyramid = build_pointmap_pyramid(samples)
 
     # Rebuild the mesh inside the fitting loop with gradient tracking.
@@ -538,6 +550,8 @@ def _reconstruct_body(
         initial_body=initial_body,
         visibility_grid=grid,
         pointmap_pyramid=pyramid,
+        diagnostics=debug_view.setdefault('surface_levels', [])
+        if debug_view is not None else None,
     )
 
 
@@ -553,7 +567,7 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
     anthropometry can be requested in that case, with equal weight
     assigned to each view.
 
-    Set debug.save_debug to True to export twelve PNGs per input under
+    Set debug.save_debug to True to export seventeen PNGs per input under
     debug.source_views in the sidecar. All use the original image size
     and a yellow outline of the actual crop. The preliminary pose shows
     MediaPipe in magenta and weak observations in orange. The fitted
@@ -563,8 +577,11 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
     occlusions in red and missing raster depth in orange. Pointmap views
     show relative depth (near is bright) and shaded surface normals.
     The comparison polygon covers the torso after skeletal fitting.
-    The front and side alignment views overlay the scaled observation
+    The 0, 45 and 90 degree alignment views overlay the scaled observation
     in turquoise on the aligned mannequin before optimization.
+    After fitting, inspect the corrected pointmap shading and its overlay
+    on the final mesh at 0, 45 and 90 degrees. The depth adjustment is
+    per observation and only logged in debug.source_views.surface_levels.
     The fitted render, both overlays and the rotated side view precede
     averaging and user changes. No debug images are produced by default.
 
@@ -751,6 +768,7 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                     initial=debug_view['initial'],
                     alignment=debug_view['alignment'],
                     preliminary_uv=debug_view['preliminary_uv'],
+                    surface_level=debug_view['surface_levels'][-1],
                     fitted=fitted_bodies[-1],
                     model=anny_model,
                 )
@@ -759,6 +777,7 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                     'image': str(path),
                     'bbox': list(map(int, bbox)),
                     'skeleton': debug_view['skeleton'],
+                    'surface_levels': debug_view['surface_levels'],
                     'alignment': debug_view['alignment'].diagnostics,
                     'debug': files,
                 })

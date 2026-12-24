@@ -13,7 +13,7 @@ from morphalo.nodes.modeling3d.utils.anny_model import AnnyAnthropometry, AnnyCa
 import torch
 from scipy.optimize import least_squares
 from .anny_model import AnnyBody
-from .local_chamfer import LocalChamfer
+from .local_chamfer import LocalChamfer, PointmapTransform
 from .pointmap_pyramid import PointmapLevel
 from .voxel_visibility import VisibilityGrid, select_visible_vertices
 
@@ -1192,12 +1192,15 @@ def estimate_initial_camera(
     # coordinates only. The focal length stays in full-resolution pixels.
     cx, cy = width / 2., height / 2.
     focal_xy = np.array([focal, focal])
+
     if intrinsics is not None:
         if focal_px is not None or (intrinsics.width, intrinsics.height) != image_size:
-            raise ValueError('Expected matching intrinsics without a focal override.')
+            raise ValueError(
+                'Expected matching intrinsics without a focal override.')
         cx, cy = intrinsics.cx, intrinsics.cy
         focal_xy = np.array([intrinsics.fx, intrinsics.fy])
         focal = focal_xy.mean()
+
     pixels = uv[use] + [x1 - cx, y1 - cy]
     points = (xyz[use] - xyz[6:8].mean(0)) / anny_to_mp_scale
     xy, z = points[:, :2], points[:, 2]
@@ -1225,7 +1228,8 @@ def estimate_initial_camera(
         focal / magnification - np.average(z, weights=w),
         depth_floor * 1.1
     )
-    fit_focal = intrinsics is None and focal_px is None and np.ptp(z) > 0.03 * depth
+    fit_focal = intrinsics is None and focal_px is None and np.ptp(
+        z) > 0.03 * depth
     start = [*(mean_uv / magnification - mean_xy), depth]
     lower = [-np.inf, -np.inf, depth_floor]
     upper = [np.inf, np.inf, np.inf]
@@ -1242,6 +1246,7 @@ def estimate_initial_camera(
         # dominating the fit. Return one weighted residual per pixel axis.
         f = params[3] if fit_focal else focal_xy
         projected = f * (xy + params[:2]) / (z + params[2])[:, None]
+
         return ((projected - pixels) * np.sqrt(w[:, None])).ravel()
 
     result = least_squares(
@@ -1493,53 +1498,634 @@ def project_vertices(
     return camera_vertices, uv.masked_fill(~valid, float('nan'))
 
 
-def _activation_resolution(label: str) -> float:
-    """Unlock skeletal lengths before circumferences and smaller surface details."""
-
-    if label in _SKELETON_CHANGES:
-        return 32
-
-    if label.startswith(('measure-', 'torso-scale-', 'hip-scale-')):
-        return 64
-
-    if label.startswith((
-        'torso-', 'breast-', 'buttocks-', 'stomach-', 'pelvis-',
-    )):
-        return 128
-
-    if label.startswith((
-        'l-upperarm-', 'r-upperarm-',
-        'l-lowerarm-', 'r-lowerarm-',
-        'l-upperleg-', 'r-upperleg-',
-        'l-lowerleg-', 'r-lowerleg-',
-        'l-foot-scale-', 'r-foot-scale-',
-    )):
-        return 256
-
-    # Keep redundant leg-length modifiers frozen. Their geometric
-    # effects are already represented by measure-upperleg-height-incr
-    # and measure-lowerleg-height-incr, activated at resolution 32.
-    #
-    # Foot translations and leg valgus modifiers remain frozen to
-    # reduce ambiguity between morphology and skeletal pose.
-    # Preserve unsupported and fine facial modifiers as well.
-    return float('inf')
-
-
-def _active_surface_joint(name: str, resolution: int) -> bool:
-    """Select non-root rotations for one surface fitting level.
-
-    Neck, head, wrists and ankles can compensate for rotations inherited
-    from their parents from the first level. Finger and toe rotations
-    remain at their incoming pose until the voxel grid is fine enough
-    to attempt local refinement. The 128 threshold is heuristic.
+class _ProjectedOrientation:
     """
+    Compare projected directions with the first surface fitting evaluation.
+
+    Parameters
+    ----------
+    model : Anny
+        Rig used for both posed vertices and hand bone heads.
+    tolerance_deg : float
+        Angular dead zone in degrees. Changes inside it cost nothing.
+
+    Notes
+    -----
+    The first call captures detached references before any Adam update.
+    Keep one instance across all resolutions to avoid accumulating drift.
+    No MediaPipe observations participate in this objective.
+    """
+
+    def __init__(self, model: Anny, tolerance_deg: float):
+        from anny.keypoints import KeypointsRegressor
+
+        self.regressor = KeypointsRegressor.coco(model).eval()
+        parts = ('shoulder', 'elbow', 'wrist', 'hip', 'knee', 'ankle',
+                 'heel', 'big_toe', 'small_toe', 'eye', 'ear')
+        names = [f'{side}_{part}' for part in parts for side in (
+            'left', 'right')]
+        self.indices = torch.tensor(
+            [self.regressor.labels.index(k) for k in names + ['nose']],
+            device=model.device,
+        )
+        # Knuckle positions follow the palm while remaining independent of
+        # distal finger flexion when the fine levels unlock the fingers.
+        self.hands = torch.tensor([
+            model.bone_labels.index(f'{bone}.{side}')
+            for bone in ('wrist', 'finger2-1', 'finger5-1') for side in ('L', 'R')
+        ], device=model.device)
+        self.cos_limit = float(np.cos(np.deg2rad(tolerance_deg)))
+        self.reference = None
+
+    def __call__(self, output, root, camera, translation):
+        """Return a dimensionless scalar with gradients through current projections."""
+        points = self.regressor(output)[0].index_select(0, self.indices)
+        hands = output['bone_poses'][0, :, :3, 3].index_select(0, self.hands)
+        _, uv = project_vertices(torch.cat((points, hands)), root, camera,
+                                 translation=translation)
+        shoulder, elbow, wrist, hip, knee, ankle, heel, big, small, eyes, ears = (
+            uv[:22].reshape(11, 2, 2).unbind()
+        )
+        nose = uv[22]
+        palm, index, pinky = uv[23:].reshape(3, 2, 2).unbind()
+        # Match the heuristic used by fit_skeleton for MediaPipe foot index.
+        toes = .75 * big + .25 * small
+        torso = torch.stack((shoulder[0] - shoulder[1], hip[0] - hip[1],
+                             shoulder.mean(0) - hip.mean(0)))
+        face = torch.stack((eyes[0] - eyes[1], ears[0] - ears[1],
+                            nose - eyes.mean(0)))
+        vectors = torch.cat((torso, elbow - shoulder, wrist - elbow,
+                             knee - hip, ankle - knee, toes - heel,
+                             (index + pinky) * .5 - palm, face))
+
+        # A near-axial segment has no reliable image direction. Weight by
+        # its initial projected length and fade out collapsed projections.
+        # Sanitize invalid projections before any differentiable norms.
+        finite = torch.isfinite(vectors).all(dim=1)
+        vectors = torch.where(finite[:, None], vectors, 0.)
+        lengths = vectors.norm(dim=1)
+        directions = vectors / lengths[:, None].clamp_min(1e-6)
+
+        if self.reference is None:
+            min_px = (.06 * lengths[2].detach()).clamp_min(2.)
+            initial_span = lengths[-3].detach().clamp_min(min_px)
+            self.nose_offset = vectors[-1].detach() / initial_span
+            self.reference = (directions.detach(), lengths.detach(), min_px)
+
+        initial, initial_lengths, min_px = self.reference
+        confidence = (torch.minimum(initial_lengths,
+                      lengths.detach()) / min_px).clamp_max(1.)
+        cosine = (initial * directions).sum(dim=1).clamp(-1., 1.)
+        angular = (self.cos_limit - cosine).clamp_min(0.)
+
+        # A horizontal eye line alone cannot distinguish a frontal face
+        # from a profile. Preserve the relative nose offset as a soft cue
+        # for yaw and pitch, with a floor for foreshortened eye baselines.
+        # The first call stores a fixed scale relative to the projected
+        # face. Each subsequent offset is normalized by its own eye span.
+        span = lengths[-3].clamp_min(min_px)
+        offset = vectors[-1] / span
+        drift = (offset - self.nose_offset).norm()
+        face_weight = torch.minimum(confidence[-3], confidence[-1])
+
+        # Gentle robust penalty beyond 10% of eye separation. This is a
+        # tunable heuristic, separate from the angular tolerance.
+        nose_loss = face_weight * \
+            (drift - .1).clamp_min(0.).square() / (1. + drift)
+
+        return ((confidence * angular).sum() + nose_loss) / confidence.sum().clamp_min(1.)
+
+
+# Surface fitting schedule (23 Dec 2026, anny_modifier_schedule.md)
+# ---------------------------------------------------------------------------
+# The default rig exposes 11 phenotypes and 254 local controls. We optimize
+# 111, freeze 149 and leave five open questions disabled. Pose is separate.
+# Each pass inherits the best state of the preceding level, even when going
+# back to a coarser grid. Freezing preserves the accumulated correction.
+# Shape can move joint centres even when local rotations are fixed.
+#
+# P1  16 32 64 128      Broad volumes, then proportions. Lock pose and root.
+# P2     32 64 128      Correct pose and XY translation. Lock shape and digits.
+# P3     32 64 128 256  Revisit shape after posing. Lock pose and root.
+# P4           128 256  Joint refinement including digits, half base rate once.
+#
+# P1 and P3 also refine the aligned pointmap depth. P2 and P4 inherit
+# that correction unchanged. Keep root Z, intrinsics, the original metric
+# alignment scale and the projected fit_skeleton reference fixed.
+# Restart Adam at every level. The schedule changes step
+# sizes only. It never rescales the loss or resets the body.
+#
+# Read the inventory below as a table. Each string runs from coarse to fine
+# within one pass. A = high, M = medium, B = low, m = minimal, - = frozen.
+# The same priorities apply to pose and shape. All rates are experimental.
+_PRIORITY = {'A': 1., 'M': .5, 'B': .25, 'm': .1, '-': 0.}
+
+# Pass, resolutions, relative tolerances, minimum updates, budget, patience.
+_PASSES = (
+    ('P1', (16, 32, 64, 128), (1e-3, 5e-4, 1e-4, 5e-5), 10, 100, 8),
+    ('P2', (32, 64, 128), (5e-4, 1e-4, 5e-5), 10, 80, 8),
+    ('P3', (32, 64, 128, 256), (1e-4, 5e-5, 1e-5, 1e-6), 15, 100, 12),
+    ('P4', (128, 256), (1e-5, 1e-6), 15, 80, 12),
+)
+
+# Rest-mesh probes below vary one coefficient at a time. Extreme values
+# illustrate side effects and are never targets for the optimizer.
+# Left/right shape controls share an increment, including valgus. This
+# limits compensation for occlusion but cannot learn new asymmetries.
+# Joint rotations remain independent.
+_SHAPE_GROUPS = {
+    # group        base    P1      P3      P4    controls
+    # Global phenotypes
+    'G':          (.003, 'AAMB', 'BB--', 'mm', (
+        'gender',
+        'muscle',
+        'proportions',
+        'weight',
+    )),
+    # Main volumes and circumferences
+    'V':          (.005, 'MAAM', 'MMBB', 'BB', (
+        'hip-scale-depth-incr',
+        'measure-bust-circ-incr',
+        'measure-calf-circ-incr',
+        'measure-hips-circ-incr',
+        'measure-thigh-circ-incr',
+        'measure-underbust-circ-incr',
+        'measure-upperarm-circ-incr',
+        'measure-waist-circ-incr',
+        'torso-scale-depth-incr',
+        'torso-scale-horiz-incr',
+    )),
+    # Seven measurements from fit_skeleton
+    'S':          (.002, '-BB-', '-BB-', 'mm', (
+        'hip-scale-horiz-incr',
+        'measure-lowerarm-length-incr',
+        'measure-lowerleg-height-incr',
+        'measure-shoulder-dist-incr',
+        'measure-upperarm-length-incr',
+        'measure-upperleg-height-incr',
+        'torso-scale-vert-incr',
+    )),
+    # Additional trunk, hip and neck proportions
+    'S2':         (.002, '--BB', '-BB-', 'mm', (
+        'hip-scale-vert-incr',
+        'hip-waist-up',
+        'measure-napetowaist-dist-incr',
+        'measure-neck-height-incr',
+        'measure-waisttohip-dist-incr',
+    )),
+    # Regional morphology
+    'R':          (.005, '-BAM', 'MAMB', 'BB', (
+        'buttocks-volume-incr',
+        'cupsize',
+        'l-lowerarm-fat-incr',
+        'l-lowerarm-muscle-incr',
+        'l-lowerleg-fat-incr',
+        'l-lowerleg-muscle-incr',
+        'l-upperarm-fat-incr',
+        'l-upperarm-muscle-incr',
+        'l-upperleg-fat-incr',
+        'l-upperleg-muscle-incr',
+        'measure-frontchest-dist-incr',
+        'measure-knee-circ-incr',
+        'measure-neck-circ-incr',
+        'pelvis-tone-incr',
+        'r-lowerarm-fat-incr',
+        'r-lowerarm-muscle-incr',
+        'r-lowerleg-fat-incr',
+        'r-lowerleg-muscle-incr',
+        'r-upperarm-fat-incr',
+        'r-upperarm-muscle-incr',
+        'r-upperleg-fat-incr',
+        'r-upperleg-muscle-incr',
+        'stomach-tone-incr',
+        'torso-vshape-incr',
+    )),
+    # Local volumes, smaller circumferences and neck scales. At +1,
+    # breast-trans-up also moves the head origin by about 9.7 mm.
+    'D':          (.003, '--BM', '-MAM', 'BB', (
+        'breast-dist-incr',
+        'breast-point-incr',
+        'breast-trans-up',
+        'breast-volume-vert-up',
+        'firmness',
+        'l-lowerarm-scale-depth-incr',
+        'l-lowerarm-scale-horiz-incr',
+        'l-lowerarm-scale-vert-incr',
+        'l-lowerleg-scale-depth-incr',
+        'l-lowerleg-scale-horiz-incr',
+        'l-lowerleg-scale-vert-incr',
+        'l-upperarm-scale-depth-incr',
+        'l-upperarm-scale-horiz-incr',
+        'l-upperarm-scale-vert-incr',
+        'l-upperarm-shoulder-muscle-incr',
+        'l-upperleg-scale-depth-incr',
+        'l-upperleg-scale-horiz-incr',
+        'l-upperleg-scale-vert-incr',
+        'measure-ankle-circ-incr',
+        'measure-wrist-circ-incr',
+        'neck-back-scale-depth-incr',
+        'neck-scale-depth-incr',
+        'neck-scale-horiz-incr',
+        'neck-scale-vert-incr',
+        'r-lowerarm-scale-depth-incr',
+        'r-lowerarm-scale-horiz-incr',
+        'r-lowerarm-scale-vert-incr',
+        'r-lowerleg-scale-depth-incr',
+        'r-lowerleg-scale-horiz-incr',
+        'r-lowerleg-scale-vert-incr',
+        'r-upperarm-scale-depth-incr',
+        'r-upperarm-scale-horiz-incr',
+        'r-upperarm-scale-vert-incr',
+        'r-upperarm-shoulder-muscle-incr',
+        'r-upperleg-scale-depth-incr',
+        'r-upperleg-scale-horiz-incr',
+        'r-upperleg-scale-vert-incr',
+        'torso-muscle-dorsi-incr',
+        'torso-muscle-pectoral-incr',
+    )),
+    # Overall hand and foot scale
+    'E':          (.003, '---B', '--MM', 'BB', (
+        'l-foot-scale-incr',
+        'l-hand-scale-incr',
+        'r-foot-scale-incr',
+        'r-hand-scale-incr',
+    )),
+    # Per-axis foot scales follow overall scale. Watch for compensation.
+    'E2':         (.002, '----', '--BM', 'BB', (
+        'l-foot-scale-depth-incr',
+        'l-foot-scale-horiz-incr',
+        'l-foot-scale-vert-incr',
+        'r-foot-scale-depth-incr',
+        'r-foot-scale-horiz-incr',
+        'r-foot-scale-vert-incr',
+    )),
+    # Valgus enters after pose correction. Extremes displace vertices
+    # by 46-52 mm. Check for compensation for knee flexion.
+    'K':          (.002, '----', '-BMM', 'BB', (
+        'l-leg-valgus-incr',
+        'r-leg-valgus-incr',
+    )),
+    # Navel depth moves only 18 vertices over 1 mm at +1.
+    'N_depth':    (.003, '----', '---B', '-B', (
+        'stomach-navel-out',
+    )),
+    # Navel position moves 143. Both may follow folds in clothing.
+    'N_position': (.003, '----', '--BM', 'BB', (
+        'stomach-navel-up',
+    )),
+    # At +1 hip-trans-up adds 39.3 mm to hip-knee distance and
+    # subtracts 38.6 mm from hip-shoulder distance.
+    'T_hip':      (.001, '----', '-BBB', 'mm', (
+        'hip-trans-up',
+    )),
+    # Trial translations. Check joint centres after each shape pass.
+    'T':          (.001, '----', '--BB', 'mm', (
+        'l-foot-trans-forward',
+        'l-foot-trans-out',
+        'neck-trans-forward',
+        'neck-trans-up',
+        'r-foot-trans-forward',
+        'r-foot-trans-out',
+        'torso-trans-forward',
+    )),
+}
+
+# Frozen inventory. Unknown labels also stay at their incoming values.
+# X  Redundant controls. Cosines of neutral vertex displacements at -1/+1
+#    (both sides combined) relative to the selected alternatives follow.
+#    torso-trans-up       torso-scale-vert-incr          .945 /  .998
+#    {l,r}-foot-trans-up  measure-lowerleg-height-incr  -.985 / -.989
+#    {l,r}-hand-trans-out measure-lowerarm-length-incr   .995 /  .989
+#    head-trans-up        measure-neck-height-incr       .997 / 1.000
+#    upperlegs-height-incr measure-upperleg-height-incr ~1    / 1
+#    lowerlegs-height-incr measure-lowerleg-height-incr  1    / 1
+# H  african, asian, caucasian, age and height. Height defaults to .5.
+#    At .75, even after matching stature, relative shoulder width falls
+#    4.7% and thigh length grows 10.4%. Scale and lengths are confounded.
+# O  hip-trans-out, neck-trans-out and bilateral hand-fingers diameter,
+#    distance and length. Finger rotations are still available in P4.
+# Q  TODO Keep these disabled pending evidence from real fits.
+#    hip-trans-forward       Do knee and shoulder shifts survive reposing?
+#    torso-trans-out         Stable asymmetry or compensation for trunk tilt?
+#    neck-double-incr        Can we separate chin profile from neck flexion?
+#    bulge-incr              Is there reliable local surface evidence?
+#    stomach-pregnant-incr   Should prominent abdomens use an explicit opt-in?
+# F  Reserve these 128 controls for face reconstruction. Expressions are
+#    outside this inventory. Head and neck rotations remain available.
+#    chin-bones-incr chin-cleft-incr chin-height-incr chin-jaw-drop-incr
+#    chin-prognathism-incr chin-prominent-incr chin-width-incr eyebrows-angle-up
+#    eyebrows-trans-forward eyebrows-trans-up forehead-nubian-incr
+#    forehead-scale-vert-incr forehead-temple-incr forehead-trans-forward head-age-incr
+#    head-angle-out head-back-scale-depth-incr head-fat-incr head-scale-depth-incr
+#    head-scale-horiz-incr head-scale-vert-incr head-trans-forward head-trans-out
+#    l-cheek-bones-incr l-cheek-inner-incr l-cheek-trans-up l-cheek-volume-incr
+#    l-ear-flap-incr l-ear-lobe-incr l-ear-rot-forward l-ear-scale-depth-incr
+#    l-ear-scale-incr l-ear-scale-vert-incr l-ear-shape-round l-ear-shape-triangle
+#    l-ear-trans-forward l-ear-trans-up l-ear-wing-incr l-eye-bag-height-incr
+#    l-eye-bag-incr l-eye-bag-out l-eye-corner1-up l-eye-corner2-up
+#    l-eye-epicanthus-out l-eye-eyefold-angle-up l-eye-eyefold-up l-eye-height1-incr
+#    l-eye-height2-incr l-eye-height3-incr l-eye-push1-out l-eye-push2-out
+#    l-eye-scale-incr l-eye-trans-out l-eye-trans-up mouth-angles-up
+#    mouth-cupidsbow-incr mouth-cupidsbow-width-incr mouth-dimples-out
+#    mouth-laugh-lines-out mouth-lowerlip-ext-up mouth-lowerlip-height-incr
+#    mouth-lowerlip-middle-up mouth-lowerlip-volume-incr mouth-lowerlip-width-incr
+#    mouth-philtrum-volume-incr mouth-scale-depth-incr mouth-scale-horiz-incr
+#    mouth-scale-vert-incr mouth-trans-forward mouth-trans-out mouth-trans-up
+#    mouth-upperlip-ext-up mouth-upperlip-height-incr mouth-upperlip-middle-up
+#    mouth-upperlip-volume-incr mouth-upperlip-width-incr nose-base-up
+#    nose-compression-uncompress nose-curve-convex nose-flaring-incr nose-greek-incr
+#    nose-hump-incr nose-nostrils-angle-up nose-nostrils-width-incr nose-point-up
+#    nose-point-width-incr nose-scale-depth-incr nose-scale-horiz-incr
+#    nose-scale-vert-incr nose-septumangle-incr nose-trans-forward nose-trans-out
+#    nose-trans-up nose-volume-incr nose-width1-incr nose-width2-incr nose-width3-incr
+#    r-cheek-bones-incr r-cheek-inner-incr r-cheek-trans-up r-cheek-volume-incr
+#    r-ear-flap-incr r-ear-lobe-incr r-ear-rot-forward r-ear-scale-depth-incr
+#    r-ear-scale-incr r-ear-scale-vert-incr r-ear-shape-round r-ear-shape-triangle
+#    r-ear-trans-forward r-ear-trans-up r-ear-wing-incr r-eye-bag-height-incr
+#    r-eye-bag-incr r-eye-bag-out r-eye-corner1-up r-eye-corner2-up
+#    r-eye-epicanthus-out r-eye-eyefold-angle-up r-eye-eyefold-up r-eye-height1-incr
+#    r-eye-height2-incr r-eye-height3-incr r-eye-push1-out r-eye-push2-out
+#    r-eye-scale-incr r-eye-trans-out r-eye-trans-up
+
+_POSE_GROUPS = {
+    # group           base   P2     P4
+    'translation': (.001, 'MMB', 'BB'),
+    'root':        (.001, 'MMB', 'BB'),
+    'spine':       (.001, 'MMB', 'BB'),
+    'limbs':       (.003, 'AAM', 'BB'),
+    'head':        (.001, 'BMM', 'MM'),
+    'extremities': (.002, 'BMA', 'MM'),
+    'digits':      (.003, '---', 'MA'),
+}
+
+
+def _joint_group(name: str) -> str | None:
+    """Map a local-bone label to its schedule, leaving twist bones fixed."""
+    if name == 'root':
+        return 'root'
+    if name.startswith('spine'):
+        return 'spine'
+    if name == 'head' or name.startswith('neck'):
+        return 'head'
+    if name.startswith(('wrist.', 'foot.')):
+        return 'extremities'
     if name.startswith(('finger', 'toe')):
-        return resolution >= 128
-    return name == 'head' or name.startswith((
-        'spine', 'neck', 'upperarm01.', 'lowerarm01.', 'wrist.',
-        'upperleg01.', 'lowerleg01.', 'foot.',
-    ))
+        return 'digits'
+    if name.startswith(('upperarm01.', 'lowerarm01.', 'upperleg01.', 'lowerleg01.')):
+        return 'limbs'
+    return None
+
+
+def _surface_rates(phase: str, column: int, scale: float) -> dict[str, float]:
+    """Resolve one zero-based column of the pass, omitting frozen groups."""
+    rates = {}
+
+    if phase == 'P4':
+        scale *= .5
+
+    # Log scale and translation as a fraction of the original XYZ extent.
+    if phase in ('P1', 'P3'):
+        rates['pointmap_scale'] = .003 * scale
+        rates['pointmap_translation'] = .001 * scale
+
+    if phase != 'P2':
+        for name, (base, p1, p3, p4, _) in _SHAPE_GROUPS.items():
+            priority = {'P1': p1, 'P3': p3, 'P4': p4}[phase][column]
+            rates[name] = scale * base * _PRIORITY[priority]
+
+    if phase in ('P2', 'P4'):
+        for name, (base, p2, p4) in _POSE_GROUPS.items():
+            priority = (p2 if phase == 'P2' else p4)[column]
+            rates[name] = scale * base * _PRIORITY[priority]
+
+    return {k: v for k, v in rates.items() if v}
+
+
+def _shape_parameters(labels, initial, n_phenotypes):
+    """
+    Compile compact Adam parameters into Anny's dense coefficient order.
+
+    Parameters
+    ----------
+    labels : sequence of str
+        Phenotypes followed by local changes, in model order.
+    initial : torch.Tensor
+        Concatenated incoming values. They may already be asymmetric.
+
+    n_phenotypes : int
+        Leading entries bounded below by zero. Local changes start at -1.
+
+    Returns
+    -------
+    groups : dict
+        One leaf vector per group present on this rig.
+    bounds : dict
+        Intersected increment limits for each vector.
+    expand : callable
+        Gather dense increments. Both sides contribute gradients to the
+        same scalar. A permanent zero slot represents frozen labels.
+    """
+    groups, bounds = {}, {}
+    lower = -initial.clone()
+    lower[n_phenotypes:] -= 1.
+    slots = {}
+    indices = {name: i for i, name in enumerate(labels)}
+
+    for group, (_, _, _, _, names) in _SHAPE_GROUPS.items():
+        pairs = {}
+
+        for name in names:
+            if name in indices:
+                key = name[2:] if name.startswith(('l-', 'r-')) else name
+                pairs.setdefault(key, []).append(name)
+
+        if not pairs:
+            continue
+
+        first, last = [], []
+        offset = 1 + sum(len(v) for v in groups.values())
+
+        for slot, members in enumerate(pairs.values(), offset):
+            first.append(indices[members[0]])
+            last.append(indices[members[-1]])
+
+            for name in members:
+                slots[name] = slot
+
+        left, right = initial[first], initial[last]
+        groups[group] = torch.zeros_like(left)
+        bounds[group] = (torch.maximum(lower[first], lower[last]),
+                         1. - torch.maximum(left, right))
+
+    order = torch.tensor([slots.get(k, 0)
+                         for k in labels], device=initial.device)
+    zero = initial.new_zeros(1)
+
+    def expand():
+        return torch.cat((zero, *groups.values())).index_select(0, order)
+
+    return groups, bounds, expand
+
+
+# Fractions, not percentages. These experimental thresholds apply to
+# the visible front only, independently of the size of the hidden layer.
+_COVERAGE_SLACK = .005
+_NEXT_COVERAGE = .90
+_COVERAGE_PATIENCE = 3
+
+
+def _optimize_level(active, rates, evaluate, project, minimum, budget, patience, tolerance):
+    """
+    Minimize one fixed objective and restore the best evaluated state.
+
+    Parameters
+    ----------
+    active : dict
+        Trainable leaf tensors for this level only.
+    rates : dict
+        Initial Adam rates keyed by active group name.
+    evaluate : callable
+        Return scalar loss and detached component values, or None when
+        the proposed mesh has left the camera's field of view.
+    project : callable
+        Enforce bounds after each update with autograd disabled.
+    minimum, budget, patience : int
+        Earliest plateau check, total update cap and stale update count.
+        Restarts share the cap. Evaluation zero is the incoming body.
+    tolerance : float
+        Relative improvement required to reset patience. Small gains
+        accumulate against the last significant checkpoint.
+
+    Returns
+    -------
+    dict
+        Update counts, stop reason and losses before and after rollback.
+        Select the lowest total loss within 0.5 percentage points of
+        peak front coverage. Three consecutive violations trigger a
+        rollback and rate reduction. A plateau shares the same restart
+        budget. Test advancement on the retained body only, after the
+        minimum update count. The last level has no advancement gate.
+    """
+    params = list(active.values())
+    reductions = stale = violations = 0
+    peak = 0.
+    candidates = []
+
+    def restart():
+        return torch.optim.Adam([
+            {'params': [param], 'lr': rates[key] * .5 ** reductions}
+            for key, param in active.items()
+        ])
+
+    def restore():
+        with torch.no_grad():
+            for param, previous in zip(params, saved):
+                param.copy_(previous)
+
+    optimizer = restart()
+
+    for step in range(budget + 1):
+        result = evaluate()
+
+        if result is None:
+            if not step:
+                raise ValueError('Initial mesh has no visible vertices.')
+            reason = 'no_visible_vertices'
+            break
+
+        loss, metrics = result
+        value = metrics['total']
+
+        if not np.isfinite(value):
+            raise FloatingPointError('Nonfinite Anny fitting objective.')
+
+        coverage = metrics.get('coverage', 1.)
+        if not step:
+            initial = metrics
+            checkpoint, checkpoint_coverage = value, coverage
+        peak = max(peak, coverage)
+        floor = peak - _COVERAGE_SLACK
+
+        # The floor can only rise. Keep non-dominated snapshots because
+        # a later peak can invalidate the cheapest earlier candidate.
+        candidates = [c for c in candidates if c[1] >= floor]
+
+        if coverage >= floor:
+            violations = 0
+
+            if not any(c[0] <= value and c[1] >= coverage for c in candidates):
+                candidates = [c for c in candidates
+                              if c[0] < value or c[1] > coverage]
+                candidates.append((value, coverage, step, metrics,
+                                   [p.detach().clone() for p in params]))
+        else:
+            violations += 1
+
+        best, _, best_step, retained, saved = min(
+            candidates, key=lambda c: (c[0], -c[1]))
+
+        if (not step or checkpoint - best > tolerance * max(abs(checkpoint), 1e-12)
+                or checkpoint_coverage < floor):
+            checkpoint, checkpoint_coverage, stale = best, retained.get(
+                'coverage', 1.), 0
+        else:
+            stale += 1
+
+        following = retained.get('next_coverage')
+
+        if step >= minimum and following is not None and following >= _NEXT_COVERAGE:
+            reason = 'next_coverage'
+            break
+
+        if step == budget:
+            reason = 'budget'
+            break
+
+        dropped = violations >= _COVERAGE_PATIENCE
+
+        if dropped or (step >= minimum and stale >= patience):
+            if reductions == 3:
+                reason = 'coverage_drop' if dropped else 'plateau'
+                break
+
+            restore()
+
+            reductions += 1
+            optimizer = restart()
+            checkpoint, checkpoint_coverage = best, retained.get(
+                'coverage', 1.)
+            stale = violations = 0
+
+            # Rebuild the graph at the restored body before taking a step.
+            loss, _ = evaluate()
+
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward(inputs=params)
+        torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
+        optimizer.step()
+
+        with torch.no_grad():
+            project()
+
+    restore()
+    loss_keys = ('total', 'chamfer', 'shape', 'pose', 'orientation', 'pointmap')
+
+    return dict(
+        updates=step,
+        best_step=best_step,
+        reductions=reductions,
+        stop_reason=reason,
+        initial_coverage=initial.get('coverage'),
+        peak_coverage=peak,
+        final_coverage=retained.get('coverage'),
+        next_coverage=retained.get('next_coverage'),
+        forced_advance=(retained.get('next_coverage') is not None
+                        and reason != 'next_coverage'),
+        visible_vertices=retained.get('visible_vertices'),
+        supplementary_vertices=retained.get('supplementary_vertices'),
+        initial_loss={k: v for k, v in initial.items() if k in loss_keys},
+        best_loss={k: v for k, v in retained.items() if k in loss_keys},
+    )
 
 
 @torch.enable_grad()
@@ -1549,12 +2135,15 @@ def fit_body(
     visibility_grid: VisibilityGrid,
     pointmap_pyramid: tuple[PointmapLevel, ...],
     *,
-    max_iterations: int = 40,
-    patience: int = 6,
+    max_iterations: int | None = None,
+    patience: int | None = None,
     learning_rate: float = 0.01,
+    orientation_weight: float = .003,
+    orientation_tolerance_deg: float = 10.,
+    diagnostics: list[dict] | None = None,
 ) -> AnnyBody:
     """
-    Refine an initialized body against a fixed multiresolution XYZ surface.
+    Jointly refine an initialized body and a global depth correction.
 
     Parameters
     ----------
@@ -1563,7 +2152,7 @@ def fit_body(
         optimized. All fitting tensors use the model device and dtype.
     initial_body : AnnyBody
         Initial proportions, local rotation vectors and camera placement.
-        The camera intrinsics remain fixed. No landmarks enter the loss.
+        The camera intrinsics remain fixed. No external landmarks enter the loss.
     visibility_grid : VisibilityGrid
         Full-frame grid estimated once from the initial projection.
         Visible vertex membership is recomputed at every evaluation.
@@ -1571,14 +2160,29 @@ def fit_body(
         Nonempty coarse-to-fine levels from build_pointmap_pyramid.
         Samples must already use the camera axes, origin and mesh units.
     max_iterations : int, optional
-        Maximum Adam updates per level. Evaluate the final update too.
+        Override the per-level update budget including restarts.
+        Defaults to 100, 80, 100 and 80 in successive passes.
     patience : int, optional
-        Stop a level after this many evaluations without a relative
-        objective improvement of at least 0.1 percent.
+        Override stale updates per plateau (8, 8, 12, 12 by default).
+        After at least 10, 10, 15 or 15 updates respectively, restore
+        the best body and halve rates on each plateau, up to three
+        times. A fourth plateau ends the level.
     learning_rate : float, optional
-        Initial Adam step for dimensionless shape coefficients, rotation
-        vectors in radians and translation relative to the cloud extent.
-        The step decreases with increasing grid resolution.
+        Global rate reference. The default .01 preserves the table.
+        Translation increments are relative to the point cloud extent.
+    diagnostics : list of dict, optional
+        Append one record per level with active step sizes, attempted and
+        retained update counts and changes from the start of that level.
+        Rotation values are rotation-vector increments in radians. Root
+        translations are reported in mesh units.
+    orientation_weight : float, optional
+        Weight of projected direction drift relative to normalized Chamfer.
+        The initial value is experimental. Zero skips the regressor and
+        restores the original objective.
+    orientation_tolerance_deg : float, optional
+        Free angular deviation in [0, 180] degrees relative to the fitted
+        skeleton. A separate nose offset term helps constrain head turns.
+        Neither term penalizes camera-space depth directly.
 
     Returns
     -------
@@ -1588,21 +2192,46 @@ def fit_body(
 
     Notes
     -----
-    Optimize the root, spine, limbs, neck, head, wrists and ankles from
-    the first level. Enable finger and toe rotations at resolution 128.
-    Unlock body phenotypes and skeletal changes at resolution 32,
-    then circumferences and local shape details at 64, 128 and 256.
-    Age, ancestry, facial detail and unselected bones remain fixed.
+    P1 and P3 optimize one global Cartesian Z stretch and offset about
+    the median depth of the finest input samples. P2 and P4 preserve
+    these corrections and allow only XY camera translation. The depth
+    correction belongs to this observation and is never applied to the
+    returned body or its camera. Diagnostic records store the accepted
+    pointmap_scale, pointmap_translation, pointmap_reference_z and
+    voxel_depth in aligned units (scale is dimensionless). The 27-cell
+    coverage rule is unchanged, so its physical Z span varies with scale.
+
+    Alternate shape, pose, shape and joint refinement. Each pass visits
+    available levels in its scheduled range. Intermediate resolutions
+    inherit the preceding column. Levels above 256 reuse the last P3
+    and P4 settings. The default pyramid runs thirteen optimizations.
+    Frozen parameters retain their values, including initial asymmetries.
+
+    Recompute the z-buffer and supported cells after each update. Include
+    hidden vertices in supported front cells, keeping distant fallback
+    matches restricted to the front. Coverage counts only front vertices
+    with a local match. Advance early at 90 percent next-level coverage
+    after the minimum updates. If that target proves unreachable, carry
+    the accepted body forward after exhaustion and log forced_advance.
+    The final level of each pass uses only current coverage and loss.
 
     Divide squared Chamfer distances by squared cloud extent to make the
     regularization weights independent of length units. Weak quadratic
     priors discourage excessive shape and joint changes. Bound non-root
     rotation-vector corrections to 0.6 radians around the initial values.
     This trust region is heuristic and does not enforce anatomical hinges.
-    Advance when the bidirectional RMS error falls below half a voxel,
-    the objective plateaus, or the iteration budget runs out.
+    Monitor relative progress on the total objective within each level.
+    A small average surface error can still hide large local errors.
     """
+    if not np.isfinite(orientation_weight) or orientation_weight < 0:
+        raise ValueError('Expected a finite nonnegative orientation weight.')
+
+    if not 0 <= orientation_tolerance_deg <= 180:
+        raise ValueError(
+            'Expected an angular tolerance between 0 and 180 degrees.')
+
     camera = initial_body.camera
+
     if model.pose_parameterization != 'local-bone':
         raise ValueError('Expected local-bone pose parameters.')
 
@@ -1610,12 +2239,15 @@ def fit_body(
         raise ValueError(
             'Visibility grid must use full-frame camera dimensions.')
 
-    if not pointmap_pyramid or any(
+    if not pointmap_pyramid or pointmap_pyramid[-1].resolution < 16 or any(
         b.resolution <= a.resolution for a, b in zip(pointmap_pyramid, pointmap_pyramid[1:])
     ):
-        raise ValueError('Expected a nonempty coarse-to-fine pyramid.')
+        raise ValueError(
+            'Expected a coarse-to-fine pyramid reaching at least 16.')
 
-    if max_iterations < 1 or patience < 1 or not 0 < learning_rate < float('inf'):
+    if ((max_iterations is not None and max_iterations < 1)
+            or (patience is not None and patience < 1)
+            or not 0 < learning_rate < float('inf')):
         raise ValueError('Expected positive optimizer settings.')
 
     initial_body.anthropometry.validate(model)
@@ -1635,121 +2267,209 @@ def fit_body(
     r0 = tensor([initial_body.pose.rotations.get(k, (0., 0., 0.))
                 for k in bones])
     t0 = tensor(camera.translation)
-    # Optimize increments only. Inactive entries have zero gradient and
-    # each level starts with fresh Adam moments to avoid stale momentum.
-    dp, dc, dr, dt = params = [
-        torch.zeros_like(base, requires_grad=True) for base in (p0, c0, r0, t0)
-    ]
+    labels = [*phenotypes, *changes]
+    shape_groups, bounds, expand = _shape_parameters(
+        labels, torch.cat((p0, c0)), len(p0))
+    groups = dict(shape_groups)
+
+    # A zero row covers every bone outside the pose schedule.
+    slots = {}
+    rotation_groups = {}
+
+    for key in _POSE_GROUPS:
+        members = [name for name in bones if _joint_group(name) == key]
+        if members:
+            slots.update({name: len(slots) + i + 1 for i,
+                         name in enumerate(members)})
+            rotation_groups[key] = r0.new_zeros((len(members), 3))
+    order = torch.tensor([slots.get(k, 0) for k in bones], device=model.device)
+    zero = r0.new_zeros((1, 3))
+    groups.update(rotation_groups)
+    # Avoid two independent global Z offsets explaining the same residual.
+    dxy = groups['translation'] = t0.new_zeros(2)
+    log_scale = groups['pointmap_scale'] = t0.new_zeros(())
+    depth_offset = groups['pointmap_translation'] = t0.new_zeros(())
+    # A single pivot makes every accepted correction transferable across
+    # levels despite their different sets of representative samples.
+    reference_z = tensor(float(np.median(pointmap_pyramid[-1].points[:, 2])))
+
+    def depth_transform():
+        return PointmapTransform(reference_z, log_scale.exp(), extent * depth_offset)
+
+    def placement():
+        return torch.cat((t0[:2] + extent * dxy, t0[2:]))
+
+
     base_pose = torch.eye(4, device=model.device,
                           dtype=model.dtype).repeat(1, len(bones), 1, 1)
-    for level in pointmap_pyramid:
-        match = LocalChamfer(level, t0)
-        res = level.resolution
-        # The same mask controls gradients, the existing local rotation
-        # prior and the correction bound. Only the root is exempt.
-        joints = tensor([_active_surface_joint(k, res) for k in bones])[:, None]
-        movable = joints.clone()
-        movable[root] = 1.
-        active_p = tensor([res >= 32 and k in ('gender', 'weight', 'muscle', 'height', 'proportions')
-                           or res >= 128 and k in ('cupsize', 'firmness') for k in phenotypes])
-        active_c = tensor([res >= _activation_resolution(k) for k in changes])
-        optimizer = torch.optim.Adam(
-            params, lr=learning_rate * min(1., 32 / res))
-        best = checkpoint = float('inf')
-        stale = 0
+    # Capture the incoming fit_skeleton reference exactly once, before P1.
+    orientation = (_ProjectedOrientation(model, orientation_tolerance_deg)
+                   if orientation_weight else None)
 
-        for step in range(max_iterations + 1):
-            # Keep tensors connected to autograd all the way through skinning.
-            # The serializable AnnyPose conversion would rebuild detached values.
-            pose = base_pose.clone()
-            pose[0, :, :3, :3] = roma.rotvec_to_rotmat(r0 + movable * dr)
-            output = model(
-                phenotype_kwargs=(p0 + active_p * dp)[None],
-                local_changes_kwargs=(c0 + active_c * dc)[None],
-                pose_parameters=pose,
-            )
-            xyz, uv = project_vertices(
-                output['vertices'][0], output['bone_poses'][0, root, :3, 3],
-                camera, translation=t0 + extent * dt,
-            )
-            visible = select_visible_vertices(uv, xyz[:, 2], visibility_grid)
-            surface = xyz[visible]
+    def increments():
+        dp, dc = expand().split((len(p0), len(c0)))
+        dr = torch.cat((zero, *rotation_groups.values())
+                       ).index_select(0, order)
+        return dp, dc, dr
 
-            if not len(surface):
-                if step:
-                    break
-                raise ValueError('Initial mesh has no visible vertices.')
+    def evaluate():
+        # Always include the cumulative corrections, including frozen ones.
+        dp, dc, dr = increments()
+        pose = base_pose.clone()
+        pose[0, :, :3, :3] = roma.rotvec_to_rotmat(r0 + dr)
+        output = model(
+            phenotype_kwargs=(p0 + dp)[None],
+            local_changes_kwargs=(c0 + dc)[None],
+            pose_parameters=pose,
+        )
+        pivot = output['bone_poses'][0, root, :3, 3]
+        translation = placement()
+        xyz, uv = project_vertices(
+            output['vertices'][0],
+            pivot,
+            camera,
+            translation=translation,
+        )
+        visible = select_visible_vertices(uv, xyz[:, 2], visibility_grid)
+        front = xyz[visible]
 
-            geometry = match(surface)
-            # Sum increments so adding inactive coefficients cannot dilute
-            # regularization. Root rotation and translation are unconstrained.
-            prior = 1e-4 * (dp.square().sum() + dc.square().sum())
-            prior = prior + 1e-5 * (joints * dr).square().sum()
-            loss = geometry / extent ** 2 + prior
-            value, error = torch.stack((loss, geometry)).detach().tolist()
-
-            if not np.isfinite(value):
-                raise FloatingPointError('Nonfinite Anny fitting objective.')
-
-            if value < best:
-                best = value
-                saved = [p.detach().clone() for p in params]
-
-            if value < checkpoint * .999:
-                stale = 0
-                checkpoint = value
-            else:
-                stale += 1
-
-            # Chamfer sums two means. Compare their average with the
-            # squared half-cell threshold after at least one update.
-            if step == max_iterations or stale >= patience or (step and error <= .5 * level.cell_size ** 2):
-                break
-
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward(inputs=params)
-            torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
-            optimizer.step()
-
-            # Enforce parameter bounds after each optimization step.
-            #
-            # Anthropometric coefficients must remain within the ranges
-            # supported by Anny: [0, 1] for phenotypes and [-1, 1] for
-            # local changes.
-            #
-            # Limit the magnitude of each joint's cumulative rotation-vector
-            # correction relative to the initial MediaPipe-based pose to
-            # 0.6 radians (approximately 34.4 degrees).
-            #
-            # This heuristic assumes that the initial pose is reasonably
-            # close to the observed pose. It prevents the optimizer from
-            # introducing excessive joint rotations to compensate for
-            # ambiguous surface correspondences, occlusions or inaccurate
-            # pointmap observations.
-            #
-            # The limit applies independently to each active joint across
-            # all optimization levels. The global root rotation remains
-            # unrestricted.
-            #
-            # This is a geometric constraint on rotation-vector increments
-            # and does not enforce physiological joint limits.
-            #
-            # Apply these corrections outside the computational graph,
-            # since they project the updated parameters back into their
-            # admissible ranges before the next optimization step.
-            with torch.no_grad():
-                dp.clamp_(-p0, 1. - p0)
-                dc.clamp_(-1. - c0, 1. - c0)
-
-                norm = dr.norm(dim=1, keepdim=True)
-                dr.div_(torch.maximum(
-                    torch.ones_like(norm),
-                    joints * norm / _MAX_JOINT_ROTATION_CORRECTION,
-                ))
-
+        if not len(front):
+            return None
+        # Rebuild the graph from the immutable level on every evaluation,
+        # including after a rollback. Use identical geometry for lookahead.
+        transform = depth_transform()
+        match = original_match.transformed(transform)
+        selected, coverage = match.select_surface(xyz, visible)
+        surface = xyz[selected]
         with torch.no_grad():
-            for param, previous in zip(params, saved):
-                param.copy_(previous)
+            following = (next_match.transformed(transform).coverage(front)
+                         if next_match is not None else None)
+
+        # Use the same priors across passes. Penalize both sides of paired
+        # modifiers and exempt the global root rotation and translation.
+        geometry = match(surface, visible=visible[selected]) / extent ** 2
+        shape_prior = 1e-4 * (dp.square().sum() + dc.square().sum())
+        pose_prior = 1e-5 * (dr[:root].square().sum() +
+                             dr[root + 1:].square().sum())
+        drift = geometry.new_zeros(())
+
+        if orientation is not None:
+            drift = orientation_weight * \
+                orientation(output, pivot, camera, translation)
+
+        # Weak priors favour the input observation. At a 2x stretch the
+        # scale penalty is about 4.8e-6. A 10% extent offset costs 1e-6.
+        pointmap_prior = 1e-5 * log_scale.square() + 1e-4 * depth_offset.square()
+        loss = geometry + shape_prior + pose_prior + drift + pointmap_prior
+        values = torch.stack((loss, geometry, shape_prior, pose_prior, drift, pointmap_prior,
+                              coverage, coverage if following is None else following))
+        metrics = dict(zip(('total', 'chamfer', 'shape', 'pose', 'orientation', 'pointmap',
+                            'coverage', 'next_coverage'), values.detach().tolist()))
+        # Compare fractions at float32 precision. For example, exactly
+        # nine hits out of ten otherwise compare below Python's 0.90.
+        metrics['coverage'] = round(metrics['coverage'], 7)
+        metrics['next_coverage'] = (None if following is None else
+                                    round(metrics['next_coverage'], 7))
+        metrics['visible_vertices'] = len(front)
+        metrics['supplementary_vertices'] = len(surface) - len(front)
+
+        return loss, metrics
+
+    def project():
+        for key, param in active.items():
+            if key in bounds:
+                param.clamp_(*bounds[key])
+            elif key == 'pointmap_scale':
+                # Experimental limits on cumulative depth correction.
+                param.clamp_(float(np.log(.5)), float(np.log(2.)))
+            elif key == 'pointmap_translation':
+                param.clamp_(-.15 / extent, .15 / extent)
+            elif key in rotation_groups and key != 'root':
+                # Bound cumulative corrections around the initial skeleton
+                # to 0.6 rad (~34 degrees) per joint. This heuristic limits
+                # compensation for occlusion and bad matches. It does not
+                # model anatomical hinges or restrict global orientation.
+                norm = param.norm(dim=1, keepdim=True)
+                param.div_(
+                    (norm / _MAX_JOINT_ROTATION_CORRECTION).clamp_min(1.))
+
+    for phase, resolutions, tolerances, minimum, cap, window in _PASSES:
+        # Never compare coverage across passes. P1 and P2 end at 128
+        # even when the shared pyramid also contains a finer level.
+        levels = [
+            level for level in pointmap_pyramid
+            if level.resolution >= resolutions[0]
+            and (resolutions[-1] == 256 or level.resolution <= resolutions[-1])
+        ]
+
+        for index, level in enumerate(levels):
+            res = level.resolution
+
+            following_level = levels[index +
+                                     1] if index + 1 < len(levels) else None
+            next_match = (
+                LocalChamfer(following_level, t0)
+                if following_level is not None else None
+            )
+
+            column = max(
+                i for i, size in enumerate(resolutions)
+                if size <= res
+            )
+            rates = _surface_rates(phase, column, learning_rate / .01)
+            active = {k: v for k, v in groups.items() if k in rates}
+
+            if not active:
+                continue
+
+            for key, param in groups.items():
+                param.requires_grad_(key in active)
+
+            original_match = LocalChamfer(level, t0)
+
+            if diagnostics is not None:
+                start = {k: v.detach().clone() for k, v in active.items()}
+                before = expand().detach()
+
+            report = _optimize_level(
+                active, rates, evaluate, project, minimum, max_iterations or cap,
+                patience or window, tolerances[column],
+            )
+
+            if diagnostics is not None:
+                with torch.no_grad():
+                    delta = {
+                        k: (v - start[k]).abs().max().item()
+                        for k, v in active.items()
+                    }
+
+                    if 'translation' in delta:
+                        delta['translation'] *= float(extent)
+
+                    # Report the restored solution, never the last rejected step.
+                    accepted = depth_transform()
+                    if 'pointmap_translation' in delta:
+                        delta['pointmap_translation'] *= float(extent)
+                        delta['pointmap_scale'] = abs(
+                            accepted.depth_scale.item() - start['pointmap_scale'].exp().item())
+                    dp, dc = (expand() - before).split((len(p0), len(c0)))
+                    diagnostics.append({
+                        **report, 'phase': phase, 'resolution': int(res),
+                        'next_resolution': (int(following_level.resolution)
+                                            if following_level is not None else None),
+                        'pointmap_scale': accepted.depth_scale.item(),
+                        'pointmap_translation': accepted.depth_translation.item(),
+                        'pointmap_reference_z': reference_z.item(),
+                        'voxel_depth': float(level.cell_size) * accepted.depth_scale.item(),
+                        'samples': len(level.points), 'tolerance': tolerances[column],
+                        'learning_rates': {k: rates[k] for k in active},
+                        'max_abs_delta': delta,
+                        'phenotype_delta': dict(zip(phenotypes, dp.tolist())),
+                        'local_delta': {k: v for k, v in zip(changes, dc.tolist()) if v},
+                    })
+
+    with torch.no_grad():
+        dp, dc, dr = increments()
 
     return AnnyBody(
         AnnyAnthropometry(
@@ -1757,6 +2477,6 @@ def fit_body(
             dict(zip(changes, (c0 + dc).detach().tolist())),
         ),
         AnnyPose(dict(zip(bones, map(tuple, (r0 + dr).detach().tolist())))),
-        replace(camera, translation=tuple(
-            (t0 + extent * dt).detach().tolist())),
+        replace(camera, translation=(
+            *placement()[:2].detach().tolist(), camera.translation[2])),
     )

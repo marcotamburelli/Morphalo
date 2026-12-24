@@ -76,7 +76,9 @@ def test_reconstruction_channels(tmp_path, monkeypatch):
     assert view['alignment']['method'] == 'torso'
     assert view['alignment']['scale'] == pytest.approx(.5, rel=.05)
     assert set(view['debug']) == {
-        'alignment_region', 'alignment_front', 'alignment_side',
+        'alignment_region', 'alignment_front', 'alignment_45', 'alignment_side',
+        'fitted_alignment_front', 'fitted_alignment_45',
+        'fitted_alignment_side', 'fitted_pointmap_shaded',
         'initial_pose', 'initial_visible', 'pointmap', 'pointmap_shaded',
         'initial_overlay', 'fitted', 'fitted_pose', 'fitted_overlay', 'fitted_side',
     }
