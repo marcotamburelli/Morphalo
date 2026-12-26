@@ -507,8 +507,9 @@ def _reconstruct_body(
 
         camera = alignment.camera
         initial_body = replace(initial_body, camera=camera)
+        silhouette = subject_mask.astype(bool)
         subject_mask = (
-            subject_mask.astype(bool)
+            silhouette
             & np.isfinite(pointmap).all(2)
             & (pointmap[..., 2] > 0)
         )
@@ -535,8 +536,8 @@ def _reconstruct_body(
     if not target_count:
         raise ValueError('The initial mannequin has no visible vertices.')
 
-    # Freeze samples and cell membership. The optimizer stretches their
-    # depths and grid together without rebuilding the sparse index.
+    # Keep the aligned samples and voxel grid fixed. The surface fit
+    # adjusts the mannequin root in camera space, including its depth.
     samples = sample_pointmap(
         pointmap,
         subject_mask,
@@ -550,6 +551,7 @@ def _reconstruct_body(
         initial_body=initial_body,
         visibility_grid=grid,
         pointmap_pyramid=pyramid,
+        silhouette=silhouette, depth=pointmap[..., 2], crop_origin=bbox[:2],
         diagnostics=debug_view.setdefault('surface_levels', [])
         if debug_view is not None else None,
     )
@@ -579,9 +581,10 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
     The comparison polygon covers the torso after skeletal fitting.
     The 0, 45 and 90 degree alignment views overlay the scaled observation
     in turquoise on the aligned mannequin before optimization.
-    After fitting, inspect the corrected pointmap shading and its overlay
-    on the final mesh at 0, 45 and 90 degrees. The depth adjustment is
-    per observation and only logged in debug.source_views.surface_levels.
+    The final overlays use the same aligned pointmap at 0, 45 and 90
+    degrees. Each debug.source_views.surface_levels entry reports the
+    accepted root translation and the observation transform, which is
+    the identity when the pointmap stays fixed.
     The fitted render, both overlays and the rotated side view precede
     averaging and user changes. No debug images are produced by default.
 

@@ -1,4 +1,4 @@
-"""Bidirectional matching against one sparse pointmap level."""
+"""Mesh-to-observation matching against one sparse pointmap level."""
 
 from copy import copy
 from dataclasses import dataclass
@@ -6,6 +6,17 @@ from dataclasses import dataclass
 import torch
 
 from .pointmap_pyramid import PointmapLevel
+
+# Relative contribution of the observation-to-mesh Chamfer term.
+#
+# 0.0  Forward only. Skip reverse correspondence search entirely.
+# 0.25 Weak reverse attraction towards unexplained observations.
+# 0.5  Moderate reverse attraction.
+# 1.0  Symmetric bidirectional Chamfer.
+#
+# Normalize the combined loss to preserve its approximate magnitude
+# relative to the other fitting penalties as this weight changes.
+REVERSE_CHAMFER_WEIGHT = 1.0
 
 
 @dataclass(frozen=True)
@@ -38,10 +49,10 @@ class PointmapTransform:
     def transform_points(self, points: torch.Tensor) -> torch.Tensor:
         """Map an XYZ origin or an array of shape (..., 3) without mutation."""
         x, y, z = points.unbind(-1)
-        
+
         # Write as a residual so the identity is exact even in float32.
         dz = (self.depth_scale - 1.) * (z - self.reference_z)
-        
+
         return torch.stack((x, y, z + dz + self.depth_translation), dim=-1)
 
     def transform_cell_size(self, side: torch.Tensor) -> torch.Tensor:
@@ -64,8 +75,7 @@ class LocalChamfer:
     Notes
     -----
     Only occupied cells are stored. Match each visible vertex against its
-    own voxel and the 26 neighbours. Reverse matching reuses those same
-    pairs. A local minimum may differ from the global nearest neighbour.
+    own voxel and the 26 neighbours. A local minimum may differ from the global nearest neighbour.
     """
 
     def __init__(self, level: PointmapLevel, reference: torch.Tensor):
@@ -109,13 +119,18 @@ class LocalChamfer:
         return (x * self.size + y) * self.size + z
 
     @staticmethod
-    def _nearest(source, target, i, j, distances, fallback=None):
+    def _nearest(source, target, i, j, distances, fallback=None, *, local_only=False):
         """Reduce candidate pairs by source index, resolving ties by target ID."""
         minimum = source.new_full((len(source),), torch.inf)
         minimum.scatter_reduce_(0, i, distances, reduce='amin')
         indices = i.new_full((len(source),), len(target))
         winners = torch.where(distances == minimum[i], j, len(target))
         indices.scatter_reduce_(0, i, winners, reduce='amin')
+
+        if local_only:
+            # Keep the sentinel for unmatched rows. The caller excludes
+            # them from both the numerator and denominator of each mean.
+            return indices
 
         # A displaced limb may have no local match. Preserve its gradient
         # with an exact search restricted to unmatched queries in blocks.
@@ -152,10 +167,20 @@ class LocalChamfer:
         return positions, valid & (self.keys[positions] == keys)
 
     @torch.no_grad()
+    def occupied(self, front):
+        """Mark vertices in occupied cells, excluding adjacent-only matches."""
+        cells = self._cells(front)
+        valid = ((cells >= 0) & (cells < self.size)).all(-1)
+        keys = self._pack(cells)
+        pos = torch.searchsorted(self.keys, keys).clamp_max(len(self.keys) - 1)
+
+        return valid & (self.keys[pos] == keys)
+
+    @torch.no_grad()
     def coverage(self, front):
         """Return the fraction of front vertices with local support before fallback."""
         _, hits = self._lookup(self._cells(front))
-        
+
         return hits.any(dim=1).float().mean()
 
     @torch.no_grad()
@@ -197,8 +222,41 @@ class LocalChamfer:
         return selected, supported.float().mean()
 
     @torch.no_grad()
-    def _matches(self, vertices, fallback=None):
-        """Find both sets of discrete correspondences without retaining a graph."""
+    def _matches(self, vertices, fallback=None, *, local_only=False):
+        """
+        Find forward and optionally reverse nearest-neighbour indices.
+
+        Parameters
+        ----------
+        vertices : torch.Tensor
+            Selected camera-space mannequin vertices, shaped (V, 3).
+        fallback : torch.Tensor or None, optional
+            Indices of mannequin vertices eligible for global reverse
+            matching when a pointmap sample has no local candidates.
+            By default all supplied vertices are eligible.
+        local_only : bool, optional
+            Restrict correspondence searches to the current voxel and
+            its 26 neighbours. Unmatched rows retain a sentinel index
+            equal to the number of available target points.
+
+        Returns
+        -------
+        observed : torch.Tensor
+            Pointmap index associated with each mannequin vertex.
+        matched : torch.Tensor or None
+            Mannequin vertex index associated with each pointmap
+            sample. None when reverse matching is disabled.
+
+        Notes
+        -----
+        Both directions share the same candidate pairs and squared
+        distances. Reverse matching therefore requires an additional
+        minimum reduction but no additional local distance matrix.
+
+        Correspondence selection is discrete and performed outside
+        the autograd graph. The caller recomputes distances using the
+        selected coordinates to preserve differentiability.
+        """
         positions, hits = self._lookup(self._cells(vertices))
         rows, slots = torch.where(hits)
         occupied = positions[rows, slots]
@@ -208,46 +266,197 @@ class LocalChamfer:
         starts = self.offsets[occupied]
         lengths = self.offsets[occupied + 1] - starts
         groups = torch.repeat_interleave(lengths)
-        i = rows[groups]
-        j = torch.arange(len(i), device=i.device) + \
-            (starts - lengths.cumsum(0) + lengths)[groups]
-        distances = (vertices[i] - self.points[j]).square().sum(-1)
 
-        return (
-            self._nearest(vertices, self.points, i, j, distances),
-            self._nearest(self.points, vertices, j, i, distances, fallback),
+        i = rows[groups]
+        j = (
+            torch.arange(len(i), device=i.device)
+            + (starts - lengths.cumsum(0) + lengths)[groups]
         )
 
-    def __call__(self, vertices: torch.Tensor, *, visible=None) -> torch.Tensor:
+        distances = (vertices[i] - self.points[j]).square().sum(-1)
+
+        # Forward correspondence: mannequin -> pointmap.
+        observed = self._nearest(
+            vertices, self.points, i, j, distances,
+            local_only=local_only,
+        )
+
+        # Reverse correspondence: pointmap -> mannequin.
+        # Avoid both the additional reduction and the potentially
+        # expensive global fallback when reverse attraction is disabled.
+        matched = None
+
+        if REVERSE_CHAMFER_WEIGHT > 0:
+            matched = self._nearest(
+                self.points, vertices, j, i, distances,
+                fallback,
+                local_only=local_only,
+            )
+
+        return observed, matched
+
+    def __call__(
+        self,
+        vertices: torch.Tensor,
+        *,
+        visible=None,
+    ) -> torch.Tensor:
         """
-        Compute the sum of the two mean squared nearest-neighbour distances.
+        Compute the weighted Chamfer loss for the whole mannequin.
 
         Parameters
         ----------
         vertices : torch.Tensor
-            Finite selected camera-space vertices (V, 3) with V > 0.
-        visible : torch.Tensor, optional
-            Boolean front mask restricted to the selected rows. Only the
-            front can receive distant reverse matches. All additional
-            rows must have local support by construction. Omit for a
-            purely visible surface.
+            Selected camera-space mannequin vertices, shaped (V, 3).
+            The selection may include supplementary vertices sharing
+            supported voxels with the visible front layer.
+        visible : torch.Tensor or None, optional
+            Boolean mask of shape (V,) identifying vertices belonging
+            to the actual front layer. When supplied, restrict global
+            reverse fallback matches to these vertices. Supplementary
+            vertices remain eligible for local correspondences.
+            By default all supplied vertices are eligible.
 
         Returns
         -------
         torch.Tensor
-            Scalar in squared mesh units. Gradients flow through both sets
-            of selected vertex coordinates with fixed indices for this step.
+            Scalar weighted Chamfer loss in squared mesh units.
+            Gradients propagate through the selected coordinates of
+            both surfaces whenever they require gradients.
+
+        Notes
+        -----
+        The forward term measures how closely the mannequin adheres
+        to the observed surface. The reverse term attracts the
+        mannequin towards portions of the observation that would
+        otherwise remain unexplained.
+
+        Let F and R be the mean squared forward and reverse distances,
+        respectively, and let w be REVERSE_CHAMFER_WEIGHT.
+
+        The combined objective is
+
+            2 * (F + w * R) / (1 + w)
+
+        The normalization preserves the approximate geometric loss
+        magnitude when both directional means are comparable.
+
+        A weight of zero disables reverse matching entirely.
+        A weight of one recovers the symmetric sum F + R.
+
+        Unlike regional fitting, whole-body fitting allows global
+        nearest-neighbour fallback for missing local correspondences.
+        This provides a recovery gradient for displaced body parts
+        that have moved beyond the local voxel neighbourhood.
         """
         if not len(vertices):
-            raise ValueError('Chamfer requires at least one visible vertex.')
+            raise ValueError(
+                'Chamfer requires at least one visible vertex.'
+            )
 
-        fallback = None if visible is None else torch.where(visible)[0]
+        fallback = None
 
-        if fallback is not None and not len(fallback):
-            raise ValueError('Chamfer requires a nonempty front layer.')
+        if visible is not None and REVERSE_CHAMFER_WEIGHT > 0:
+            fallback = torch.where(visible)[0]
+
+            if not len(fallback):
+                raise ValueError(
+                    'Chamfer requires a nonempty front layer.'
+                )
 
         observed, matched = self._matches(vertices, fallback)
-        forward = (vertices - self.points[observed]).square().sum(-1)
-        reverse = (vertices[matched] - self.points).square().sum(-1)
 
-        return forward.mean() + reverse.mean()
+        # Every selected mannequin vertex contributes equally,
+        # independently of its anatomical region.
+        forward = (
+            vertices - self.points[observed]
+        ).square().sum(-1).mean()
+
+        if matched is None:
+            return 2. * forward
+
+        reverse = (
+            vertices[matched] - self.points
+        ).square().sum(-1).mean()
+
+        weight = REVERSE_CHAMFER_WEIGHT
+
+        return 2. * (forward + weight * reverse) / (1. + weight)
+
+    def regional_loss(self, vertices: torch.Tensor):
+        """
+        Compute the weighted local Chamfer loss for an active region union.
+
+        Parameters
+        ----------
+        vertices : torch.Tensor
+            Selected camera-space mannequin vertices belonging to
+            the currently active anatomical regions, shaped (V, 3).
+
+        Returns
+        -------
+        tuple of (torch.Tensor, int) or None
+            Weighted Chamfer loss in squared mesh units and the number
+            of mannequin vertices with valid local correspondences.
+
+            Return None when no local correspondence exists.
+
+        Notes
+        -----
+        Both correspondence directions are restricted to the current
+        voxel and its 26 neighbours.
+
+        Only mannequin vertices with local observation support
+        contribute to the forward mean. Similarly, only pointmap
+        samples with local mannequin support contribute to the
+        reverse mean.
+
+        This restriction is particularly important during progressive
+        anatomical activation. For example, while fitting the trunk,
+        distant observations belonging to the hands or feet must not
+        attract the trunk towards those body parts.
+
+        Each directional mean is normalized independently by its
+        number of valid correspondences. This prevents differences
+        in sampling density between the mannequin and the pointmap
+        from directly determining their relative contribution.
+
+        REVERSE_CHAMFER_WEIGHT controls the relative importance of
+        unexplained observations. A zero weight skips reverse matching
+        and its associated reductions entirely.
+
+        The weighting and normalization follow the same convention
+        as the whole-body Chamfer loss.
+        """
+        observed, matched = self._matches(
+            vertices,
+            local_only=True,
+        )
+
+        # Unmatched vertices carry a sentinel equal to the number
+        # of pointmap samples. Exclude them from the forward mean.
+        mesh = torch.where(observed < len(self.points))[0]
+
+        if not len(mesh):
+            return None
+
+        forward = (
+            vertices[mesh] - self.points[observed[mesh]]
+        ).square().sum(-1).mean()
+
+        if matched is None:
+            return 2. * forward, len(mesh)
+
+        # Restrict reverse attraction to observations supported by
+        # the currently active anatomical surface.
+        target = torch.where(matched < len(vertices))[0]
+
+        reverse = (
+            vertices[matched[target]] - self.points[target]
+        ).square().sum(-1).mean()
+
+        weight = REVERSE_CHAMFER_WEIGHT
+
+        loss = 2. * (forward + weight * reverse) / (1. + weight)
+
+        return loss, len(mesh)

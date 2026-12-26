@@ -29,8 +29,8 @@ def test_local_pairs_and_gradients(resolution):
     local = torch.from_numpy(np.abs(a[:, None] - b).max(-1) <= 1)
     distances = (vertices[:, None] - match.points).square().sum(-1)
     restricted = distances.masked_fill(~local, torch.inf)
-    expected = sum(torch.where(local.any(axis), restricted.min(axis).values,
-                               distances.min(axis).values).mean() for axis in (0, 1))
+    expected = 2 * torch.where(local.any(1), restricted.min(1).values,
+                               distances.min(1).values).mean()
     actual = match(vertices)
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(torch.autograd.grad(actual, vertices)[0],
@@ -41,13 +41,21 @@ def test_empty_neighbourhood_and_upper_face():
     level, = build_pointmap_pyramid(np.array([[0., 0., 0.], [1., 0., 0.]]), (16,))
     v = torch.tensor([[1., 0., 0.]])
     match = LocalChamfer(level, v)
-    assert match(v).item() == .5
+    assert match(v).item() == 0.
     assert match(v + 10).isfinite()
     with pytest.raises(ValueError):
         match(v[:0])
 
 
-def test_body_refinement_on_translated_surface():
+@pytest.mark.parametrize('deform', [False, True])
+def test_body_refinement_on_translated_surface(monkeypatch, deform):
+    from io import StringIO
+    from functools import partial
+    from tqdm import tqdm
+    from morphalo.nodes.modeling3d.utils import anny_body_fitting as fitting
+
+    stream = StringIO()
+    monkeypatch.setattr(fitting, 'tqdm', partial(tqdm, file=stream))
     anny = pytest.importorskip('anny')
     model = anny.Anny(rig='anny', topology='anny', phenotypes='all',
                       local_changes='default', pose_parameterization='local-bone').float().eval()
@@ -64,26 +72,52 @@ def test_body_refinement_on_translated_surface():
     grid = estimate_visibility_grid(uv, xyz[:, 2], model.get_triangular_faces(),
                                     image_size=(640, 640), focal_px=camera.fx)
     visible = xyz[select_visible_vertices(uv, xyz[:, 2], grid)]
-    target = visible.detach().numpy() + np.array([.04, 0., 0.], dtype=np.float32)
+    offset = [.04, 0., 0.] if deform else [0., 0., .04]
+    target = visible.detach().numpy() + np.array(offset, dtype=np.float32)
     pyramid = build_pointmap_pyramid(target)
     measure = LocalChamfer(pyramid[-1], visible)
     records = []
-    fitted = fit_body(model, body, grid, pyramid, diagnostics=records)
-    assert len(records) == 13
-    assert fitted.camera.translation[2] == camera.translation[2]
+    fitted = fit_body(model, body, grid, pyramid, diagnostics=records, max_iterations=2,
+                      show_progress=True, **({'deform_pointmap': True} if deform else {}))
+    for phase, count in [('P0', 16), ('P1', 3), ('P2', 12)]:
+        assert any(f'Anny {phase}' in line and f'{count}/{count}' in line
+                   for line in stream.getvalue().splitlines())
+    assert 'G1 res=16 step=0/2' in stream.getvalue()
+    assert len(records) == 31
+    assert [r['phase'] for r in records] == ['P0'] * 16 + ['P1'] * 3 + ['P2'] * 12
+    assert records[0]['region'] == 'G0'
+    assert records[16]['region'] == 'body'
+    if deform:
+        assert fitted.camera.translation[2] == camera.translation[2]
+        assert any(row['pointmap_scale'] != 1. for row in records)
+        assert fitted.camera.translation[0] > 0.
+    else:
+        assert fitted.camera.translation[2] > camera.translation[2]
+        assert all(row['pointmap_scale'] == 1. and row['pointmap_translation'] == 0.
+                   for row in records)
+        assert tuple(records[-1]['root_translation']) == fitted.camera.translation
+    for offset in (0, 4, 8, 12, 19, 23, 27):
+        sweep = records[offset:offset + 4]
+        assert [r['stage'] for r in sweep] == ['G0', 'G1', 'G2', 'G3']
+        assert len({r['resolution'] for r in sweep}) == 1
+        for previous, current in zip(sweep, sweep[1:]):
+            rates = current['learning_rates']
+            assert previous['learning_rates'].keys() <= rates.keys()
+            assert rates['root'] == previous['learning_rates']['root'] * .5
+            assert previous['reductions'] == 0
     assert len({r['pointmap_reference_z'] for r in records}) == 1
     for row in records:
         level = next(l for l in pyramid if l.resolution == row['resolution'])
         assert row['voxel_depth'] == pytest.approx(level.cell_size * row['pointmap_scale'])
     for previous, current in zip(records, records[1:]):
-        if current['phase'] in ('P2', 'P4'):
+        if current['phase'] == 'P2':
             for key in ('pointmap_scale', 'pointmap_translation'):
                 assert current[key] == previous[key]
     for row in records:
-        assert row['final_coverage'] >= row['peak_coverage'] - .005
+        assert row['best_loss']['total'] <= row['initial_loss']['total']
         assert row['visible_vertices'] > 0
         assert row['supplementary_vertices'] >= 0
-    for i in (3, 6, 10, 12):
+    for i in set(range(31)) - {3, 7, 11, 16, 17, 22, 26}:
         assert records[i]['next_coverage'] is None
         assert not records[i]['forced_advance']
     refined, uv = project(fitted)
@@ -92,28 +126,32 @@ def test_body_refinement_on_translated_surface():
     assert body.to_dict() == original
     assert fitted.anthropometry.phenotypes['age'] == .5
     assert fitted.camera.fx == camera.fx
-    assert fitted.camera.translation[0] > 0.
     assert AnnyBody.from_dict(fitted.to_dict()) == fitted
 
 
-def test_surface_joint_activation():
-    from morphalo.nodes.modeling3d.utils.anny_body_fitting import (
-        _joint_group, _surface_rates,
-    )
+def test_skinning_regions():
+    from morphalo.nodes.modeling3d.utils.anny_body_fitting import _region_masks
 
-    for name in ('neck01', 'neck02', 'neck03', 'head', 'wrist.L', 'wrist.R',
-                 'foot.L', 'foot.R', 'spine01', 'upperarm01.L', 'lowerleg01.R'):
-        assert _joint_group(name) in _surface_rates('P2', 0, 1.)
-    for name in ('finger1-1.L', 'finger5-3.R', 'toe1-2.R', 'toe5-3.L'):
-        assert _joint_group(name) == 'digits'
-    assert _joint_group('root') == 'root'
-    assert _joint_group('metacarpal1.R') is None
-    assert _joint_group('upperarm02.L') is None
+    class Rig:
+        bone_labels = ['upperleg01.L', 'upperleg02.L', 'lowerleg01.L']
+        vertex_bone_indices = torch.tensor([[0, 1, 2], [0, 1, 2]])
+        vertex_bone_weights = torch.tensor([[.3, .3, .4], [.2, .1, .7]])
+
+    rig = Rig()
+    masks = _region_masks(rig)
+    assert masks is _region_masks(rig)
+    assert masks['upperlegs'].tolist() == [True, False]
+    assert masks['lowerlegs'].tolist() == [False, True]
+    assert (torch.stack(list(masks.values())).sum(0) == 1).all()
+    other = Rig()
+    other.bone_labels = ['unknown', *rig.bone_labels[1:]]
+    with pytest.raises(ValueError, match='Unmapped'):
+        _region_masks(other)
 
 
 def test_surface_schedule():
     from morphalo.nodes.modeling3d.utils.anny_body_fitting import (
-        _PASSES, _POSE_GROUPS, _SHAPE_GROUPS, _surface_rates,
+        _PASSES, _REGIONS, _SHAPE_GROUPS, _surface_rates, _joint_group,
     )
 
     labels = [k for *_, names in _SHAPE_GROUPS.values() for k in names]
@@ -124,21 +162,63 @@ def test_surface_schedule():
     })
     for phase, levels, tolerances, *_ in _PASSES:
         assert len(levels) == len(tolerances)
-        for column in range(len(levels)):
-            rates = _surface_rates(phase, column, 1.)
-            if phase in ('P1', 'P3'):
-                assert rates.keys().isdisjoint(_POSE_GROUPS)
-            if phase == 'P2':
-                assert rates.keys().isdisjoint(_SHAPE_GROUPS)
-            assert ('digits' in rates) == (phase == 'P4')
-            for name in ('pointmap_scale', 'pointmap_translation'):
-                assert (name in rates) == (phase in ('P1', 'P3'))
-    assert _surface_rates('P1', 0, 1.) == {
-        'G': .003, 'V': .0025, 'pointmap_scale': .003, 'pointmap_translation': .001,
-    }
-    assert _surface_rates('P4', 1, 1.)['digits'] == .0015
-    assert 'N_depth' not in _surface_rates('P3', 2, 1.)
-    assert 'N_depth' in _surface_rates('P3', 3, 1.)
+        for res in levels:
+            for region in (('body',) if phase == 'P1' else _REGIONS):
+                rates = _surface_rates(phase, region, res, 1.)
+                for key in rates.keys() & _SHAPE_GROUPS.keys():
+                    assert region == 'body' or _SHAPE_GROUPS[key][0] == region
+                movable = _surface_rates(phase, region, res, 1., deform_pointmap=True)
+                for name in ('pointmap_scale', 'pointmap_translation'):
+                    assert name not in rates
+                    assert (name in movable) == (phase != 'P2')
+                for group, owner in [('fingers', 'hands'), ('toes', 'feet')]:
+                    assert (group in rates) == (phase == 'P2' and res >= 128 and region == owner)
+    thigh = _surface_rates('P0', 'upperlegs', 16, 1.)
+    assert _joint_group('upperleg01.L') in thigh
+    assert _joint_group('lowerleg01.R') not in thigh
+    assert _joint_group('upperarm02.L') is None
+    assert _joint_group('metacarpal1.R') is None
+    assert 'upperlegs.measure-thigh-circ' in thigh
+    assert 'body.constitution' in _surface_rates('P1', 'body', 32, 1.)
+    assert 'trunk.navel' not in _surface_rates('P2', 'trunk', 128, 1.)
+    assert 'trunk.navel' in _surface_rates('P2', 'trunk', 256, 1.)
+
+
+def test_lower_loss_wins_despite_lost_coverage():
+    from morphalo.nodes.modeling3d.utils.anny_body_fitting import _optimize_level
+
+    active = {k: torch.zeros((), requires_grad=True) for k in ('body', 'depth')}
+
+    def evaluate():
+        loss = sum((x - 1).square() for x in active.values())
+        initial = active['depth'].item() == 0.
+        return loss, dict(total=loss.item(),
+                          coverage=1. if initial else .4)
+
+    report = _optimize_level(active, dict.fromkeys(active, .1), evaluate,
+                             lambda: None, 1, 1, 1, .001)
+    assert report['best_step'] == 1
+    assert report['peak_coverage'] == 1.
+    assert report['final_coverage'] == .4
+    assert all(x.item() > 0. for x in active.values())
+    report = _optimize_level(active, dict.fromkeys(active, .1), lambda: None,
+                             lambda: None, 1, 1, 1, .001)
+    assert report['stop_reason'] == 'no_observations'
+
+
+def test_regional_matching_excludes_distant_rows():
+    level, = build_pointmap_pyramid(np.array([[0., 0., 0.], [1., 0., 0.]]), (16,))
+    v = torch.tensor([[.07, 0., 0.], [.5, 0., 0.]], requires_grad=True)
+    match = LocalChamfer(level, v)
+    match.points.requires_grad_()
+    assert not match.occupied(v).any()
+    assert match.regional_loss(v[1:]) is None
+    loss, mesh = match.regional_loss(v)
+    assert mesh == 1
+    assert loss.item() == pytest.approx(2 * .07**2)
+    loss.backward()
+    assert v.grad[0, 0] > 0 and match.points.grad[0, 0] < 0
+    assert not v.grad[1].any() and not match.points.grad[1].any()
 
 
 def test_paired_increments_preserve_asymmetry_and_bounds():
@@ -148,13 +228,13 @@ def test_paired_increments_preserve_asymmetry_and_bounds():
         ['height', 'r-leg-valgus-incr', 'l-leg-valgus-incr'],
         torch.tensor([.5, .9, -.8]), 1,
     )
-    x = groups['K'].requires_grad_()
+    x = groups['upperlegs.leg-valgus'].requires_grad_()
     expand().sum().backward()
     assert x.grad.item() == 2.
     with torch.no_grad():
-        x.fill_(1.).clamp_(*bounds['K'])
+        x.fill_(1.).clamp_(*bounds['upperlegs.leg-valgus'])
         assert expand().tolist() == pytest.approx([0., .1, .1])
-        x.fill_(-1.).clamp_(*bounds['K'])
+        x.fill_(-1.).clamp_(*bounds['upperlegs.leg-valgus'])
         assert expand().tolist() == pytest.approx([0., -.2, -.2])
 
 
@@ -191,15 +271,15 @@ def test_front_support_expands_only_the_same_voxel():
     assert x.grad[2] == x.grad[4] == 0
 
 
-def test_reverse_fallback_cannot_pull_hidden_vertices():
+def test_unused_observation_exerts_no_reverse_attraction():
     level, = build_pointmap_pyramid(np.array([[0., 0., 0.], [1., 0., 0.]]), (16,))
     v = torch.tensor([[.01, 0., 0.], [.05, 0., 0.]])
     match = LocalChamfer(level, v)
     selected, _ = match.select_surface(v, torch.tensor([True, False]))
     assert selected.all()
-    # The distant point at 1 must match .01 even though .05 is closer.
+    # Only the observation at zero is selected by these two mesh vertices.
     loss = match(v, visible=torch.tensor([True, False]))
-    assert loss.item() == pytest.approx((.01**2 + .05**2 + .01**2 + .99**2) / 2)
+    assert loss.item() == pytest.approx(.01**2 + .05**2)
 
 
 def _coverage_run(rows, minimum=1):
@@ -218,13 +298,13 @@ def _coverage_run(rows, minimum=1):
     return report, x.item()
 
 
-def test_rising_coverage_floor_recovers_earlier_candidate():
+def test_higher_coverage_cannot_evict_minimum_loss():
     report, x = _coverage_run([(1., .90, None), (2., .904, None), (3., .908, None)])
-    assert report['best_step'] == 1
-    assert report['final_coverage'] == .904
+    assert report['best_step'] == 0
+    assert report['final_coverage'] == .90
     assert report['peak_coverage'] == .908
     assert not report['forced_advance']
-    assert x == pytest.approx(-.1)
+    assert x == 0.
 
 
 def test_next_coverage_uses_retained_body_and_minimum():
@@ -232,20 +312,17 @@ def test_next_coverage_uses_retained_body_and_minimum():
                               minimum=2)
     assert report['stop_reason'] == 'next_coverage'
     assert report['updates'] == 2
-    report, _ = _coverage_run([(3., .95, .8), (1., .91, .99)])
+    report, _ = _coverage_run([(3., .95, .8), (4., .91, .99)])
     assert report['forced_advance']
     assert report['next_coverage'] == .8
     assert report['best_step'] == 0
 
 
-def test_persistent_coverage_loss_rolls_back():
-    # Each restart evaluates the restored state before the next update.
-    good = (1., .96, None)
-    bad = (.5, .9, None)
-    report, x = _coverage_run(([good] + [bad] * 3) * 4 + [bad])
-    assert report['stop_reason'] == 'coverage_drop'
-    assert report['reductions'] == 3
-    assert x == 0.
+def test_falling_coverage_does_not_restart_or_stop():
+    report, x = _coverage_run([(10. - i, 1. - i / 10, None) for i in range(8)])
+    assert report['stop_reason'] == 'budget'
+    assert report['reductions'] == 0
+    assert x == pytest.approx(-.7)
 
 
 def test_pointmap_transform_reuses_grid_and_preserves_gradients():
@@ -288,3 +365,32 @@ def test_depth_transform_changes_coverage_before_global_fallback():
     assert match.coverage(v).item() == 0.
     assert adjusted.coverage(v).item() == 1.
     assert adjusted(v) < match(v)
+
+
+@pytest.mark.parametrize('xy,z', [(False, False), (True, False), (False, True), (True, True)])
+def test_crop_containment_gradients(monkeypatch, xy, z):
+    from morphalo.nodes.modeling3d.utils import anny_body_fitting as fitting
+
+    monkeypatch.setattr(fitting, 'XY_CONTAINMENT', xy)
+    monkeypatch.setattr(fitting, 'Z_CONTAINMENT', z)
+    camera = AnnyCamera(640, 640, 700., 700., 320., 320., (0., 0., 3.))
+    mask = np.ones((8, 8), bool)
+    mask[:, :3] = False
+    depth = np.full(mask.shape, 3.)
+    depth[4, 5] = np.nan
+    xyz = torch.tensor([[0., 0., v] for v in (2., 2., 4., 2., 2.)], requires_grad=True)
+    uv = torch.tensor([[10., 24.], [14., 24.], [14., 25.], [15., 24.], [21., 24.]],
+                      requires_grad=True)
+    evaluate = fitting._containment(mask, depth, (10, 20), camera, xyz, 2.)
+    if not (xy or z):
+        assert evaluate is None
+        return
+    lateral, front = evaluate(xyz, uv)
+    (lateral + front).backward()
+    assert bool(uv.grad[0, 0] < 0) == xy
+    assert bool(uv.grad[-1, 0] > 0) == xy
+    if z:
+        assert xyz.grad[1, 2] < 0
+        assert not xyz.grad[[0, 2, 3, 4]].any()
+    else:
+        assert xyz.grad is None
