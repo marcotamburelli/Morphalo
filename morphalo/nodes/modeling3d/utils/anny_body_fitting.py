@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from time import perf_counter
 from tqdm.auto import tqdm
 from weakref import WeakKeyDictionary
@@ -17,7 +17,7 @@ from morphalo.nodes.modeling3d.utils.anny_model import AnnyAnthropometry, AnnyCa
 import torch
 from scipy.optimize import least_squares
 from .anny_model import AnnyBody
-from .local_chamfer import LocalChamfer, PointmapTransform
+from .local_chamfer import LocalChamfer
 from .pointmap_pyramid import PointmapLevel
 from .voxel_visibility import VisibilityGrid, select_visible_vertices
 
@@ -1601,6 +1601,9 @@ class _ProjectedOrientation:
 
 
 # See ../anny_body_reconstruction.md for the rationale and frozen inventory.
+# Execution order in fit_body: phase -> resolution -> anatomical stage.
+# Each row runs to completion before the next row starts. The last accepted
+# body carries over even when the next phase returns to a coarser grid.
 # Pass, resolutions, relative tolerances, minimum updates, budget, patience.
 _PASSES = (
     ('P0', (16, 32, 64, 128), (1e-3, 5e-4, 1e-4, 5e-5), 10, 100, 8),
@@ -1618,9 +1621,6 @@ _REGIONS = {
     'lowerarms': ('lowerarm',),
     'hands': ('wrist', 'metacarpal', 'finger'),
 }
-# Independent experiments. Both off isolates the cumulative forward fit.
-XY_CONTAINMENT = True
-Z_CONTAINMENT = True
 
 _STEP_DECAY = .5
 _STAGES = (
@@ -1687,161 +1687,826 @@ def _region_masks(model):
     return masks
 
 
-# Each entry specifies the anatomical owner, base Adam rate, activation
-# levels for P0/P1/P2 and model labels. None freezes the group. A negative
-# level denotes a quarter-rate update from that resolution onwards.
+@dataclass(frozen=True, slots=True)
+class PhaseRate:
+    """Control when a shape group starts training and how fast it learns.
+
+    Parameters
+    ----------
+    min_resolution : int
+        First eligible voxel resolution, inclusive. The group remains
+        eligible at every finer resolution in this phase. Its anatomical
+        region must also be active before the optimizer can update it.
+    multiplier : float, optional
+        Positive factor applied to the group's base Adam learning rate.
+        The default 1.0 preserves the base rate. Use 0.25 for a quarter
+        rate or 0.1 for a tenth. This factor stays constant throughout
+        the phase, including when a finer voxel grid restarts at G0.
+
+    Notes
+    -----
+    Each shape group maps phase names to activation rules. Use None
+    to freeze the group for an entire phase. A frozen group retains its
+    last accepted value. No penalty pulls it towards the initial body.
+
+    The phase multiplier is independent of the global learning rate
+    scale and the anatomical decay applied by _stage_rates. It changes
+    the optimizer step size without weighting the loss or its gradients.
+    Adam can still take different steps for individual coefficients.
+
+    Examples
+    --------
+    With a base rate of 0.005 and the default global scale, the schedule
+    below enables full rates from 16 in P0 and 32 in P1. P2 starts at
+    64 with a rate of 0.00125. For a trunk group this becomes 0.000625
+    at G1 because the anatomical schedule applies another factor of 0.5.
+
+    >>> schedule = {'P0': PhaseRate(16), 'P1': PhaseRate(32),
+    ...             'P2': PhaseRate(64, multiplier=0.25)}
+    >>> 0.005 * schedule['P2'].multiplier
+    0.00125
+    """
+
+    min_resolution: int
+    multiplier: float = 1.0
+
+    def __post_init__(self):
+        if type(self.min_resolution) is not int or self.min_resolution <= 0:
+            raise ValueError('min_resolution must be a positive integer.')
+        if not np.isfinite(self.multiplier) or self.multiplier <= 0:
+            raise ValueError('multiplier must be finite and positive. Use None to freeze a phase.')
+
+
+@dataclass(frozen=True, slots=True)
+class ShapeGroup:
+    """Describe the shape coefficients trained together by the surface fit.
+
+    Parameters
+    ----------
+    region : str
+        Anatomical owner used by the cumulative G0-G3 schedule. It controls
+        when the group joins the optimizer and when regional decay starts.
+        It does not restrict which vertices the coefficients can deform.
+        The special owner 'body' is used for global controls. The P2
+        exception for gender is handled explicitly by _stage_rates.
+    learning_rate : float
+        Positive base Adam rate before phase, global and regional scaling.
+    phases : dict of str to PhaseRate or None
+        Activation rules keyed by phase name. An omitted phase or an
+        explicit None keeps the last accepted values frozen. Dictionary
+        order has no effect on execution, which is defined by _PASSES.
+    anny_params : tuple of str
+        Anny phenotype or local change labels. Each independent coefficient
+        has its own gradient and Adam moments. _shape_parameters ties the
+        increments of matching left/right labels within this group so that
+        both sides contribute to the same update.
+
+    Notes
+    -----
+    A group defines how the optimizer can update parameters. It neither
+    adds a loss term nor determines the visible surface used by Chamfer.
+    """
+
+    region: str
+    learning_rate: float
+    phases: dict[str, PhaseRate | None]
+    anny_params: tuple[str, ...]
+
+    def __post_init__(self):
+        if self.region != 'body' and self.region not in _REGIONS:
+            raise ValueError(f'Unknown anatomical region {self.region!r}.')
+        if not np.isfinite(self.learning_rate) or self.learning_rate <= 0:
+            raise ValueError('learning_rate must be finite and positive.')
+        for phase, rule in self.phases.items():
+            if phase not in {name for name, *_ in _PASSES}:
+                raise ValueError(f'Unknown fitting phase {phase!r}.')
+            if rule is not None and not isinstance(rule, PhaseRate):
+                raise TypeError(f'Expected PhaseRate or None for {phase}.')
+        if not self.anny_params or len(set(self.anny_params)) != len(self.anny_params):
+            raise ValueError('Each group requires distinct Anny parameter labels.')
+
+    def rate(self, phase: str, resolution: int, scale: float = 1.0) -> float | None:
+        """Resolve the initial Adam rate for an eligible anatomical group.
+
+        Parameters
+        ----------
+        phase : str
+            Current pass name, e.g. 'P2'.
+        resolution : int
+            Current voxel grid resolution. The activation threshold is
+            inclusive and remains in effect at finer levels of this pass.
+        scale : float, optional
+            Global learning rate scale including any regional decay already
+            applied by the caller. Defaults to 1.0.
+
+        Returns
+        -------
+        float or None
+            Base rate scaled once by the caller and phase factors, or None
+            when frozen. Plateau handling may lower the rate afterwards.
+        """
+        rule = self.phases.get(phase)
+        if rule is None or resolution < rule.min_resolution:
+            return None
+
+        return self.learning_rate * scale * rule.multiplier
+
+
 # Keep the five unresolved controls disabled until their effects can be
 # separated from pose and occlusion (see the technical specification).
 _SHAPE_GROUPS = {
-    'body.constitution': ('body', 0.003, (None, 32, None), (
-        'gender', 'muscle',
-        'proportions', 'weight',
-    )),
-    'trunk.volumes': ('trunk', 0.005, (16, -32, -64), (
-        'hip-scale-depth-incr', 'measure-bust-circ-incr',
-        'measure-hips-circ-incr', 'measure-underbust-circ-incr',
-        'measure-waist-circ-incr', 'torso-scale-depth-incr',
-        'torso-scale-horiz-incr',
-    )),
-    'trunk.skeleton': ('trunk', 0.002, (-32, -32, None), (
-        'hip-scale-horiz-incr', 'measure-shoulder-dist-incr',
-        'torso-scale-vert-incr',
-    )),
-    'trunk.proportions': ('trunk', 0.002, (-64, -64, None), (
-        'hip-scale-vert-incr', 'hip-waist-up',
-        'measure-napetowaist-dist-incr', 'measure-waisttohip-dist-incr',
-    )),
-    'trunk.contours': ('trunk', 0.005, (32, -32, 64), (
-        'buttocks-volume-incr', 'measure-frontchest-dist-incr',
-        'pelvis-tone-incr', 'stomach-tone-incr',
-        'torso-vshape-incr',
-    )),
-    'trunk.cupsize': ('trunk', 0.005, (32, 32, 64), (
-        'cupsize',
-    )),
-    'trunk.details': ('trunk', 0.003, (None, None, 128), (
-        'breast-dist-incr', 'breast-point-incr',
-        'breast-trans-up', 'breast-volume-vert-up',
-        'torso-muscle-dorsi-incr', 'torso-muscle-pectoral-incr',
-    )),
-    'trunk.firmness': ('trunk', 0.003, (None, 64, 64), (
-        'firmness',
-    )),
-    'trunk.navel': ('trunk', 0.003, (None, None, 256), (
-        'stomach-navel-out', 'stomach-navel-up',
-    )),
-    'trunk.translations': ('trunk', 0.001, (None, None, -128), (
-        'hip-trans-up', 'torso-trans-forward',
-    )),
-    'head.measure-neck-height': ('head', 0.002, (-64, -64, None), (
-        'measure-neck-height-incr',
-    )),
-    'head.neck-scale-vert': ('head', 0.003, (-64, -64, None), (
-        'neck-scale-vert-incr',
-    )),
-    'head.measure-neck-circ': ('head', 0.005, (32, -32, 64), (
-        'measure-neck-circ-incr',
-    )),
-    'head.neck-width-depth': ('head', 0.003, (-64, -64, -64), (
-        'neck-back-scale-depth-incr', 'neck-scale-depth-incr',
-        'neck-scale-horiz-incr',
-    )),
-    'head.translations': ('head', 0.001, (None, None, -128), (
-        'neck-trans-forward', 'neck-trans-up',
-    )),
-    'upperlegs.measure-thigh-circ': ('upperlegs', 0.005, (16, -32, -64), (
-        'measure-thigh-circ-incr',
-    )),
-    'upperlegs.measure-upperleg-height': ('upperlegs', 0.002, (-32, -32, None), (
-        'measure-upperleg-height-incr',
-    )),
-    'upperlegs.mass': ('upperlegs', 0.005, (32, -32, 64), (
-        'l-upperleg-fat-incr', 'l-upperleg-muscle-incr',
-        'r-upperleg-fat-incr', 'r-upperleg-muscle-incr',
-    )),
-    'upperlegs.width-depth': ('upperlegs', 0.003, (-64, -64, -64), (
-        'l-upperleg-scale-depth-incr', 'l-upperleg-scale-horiz-incr',
-        'r-upperleg-scale-depth-incr', 'r-upperleg-scale-horiz-incr',
-    )),
-    'upperlegs.upperleg-scale-vert': ('upperlegs', 0.003, (-64, -64, None), (
-        'l-upperleg-scale-vert-incr', 'r-upperleg-scale-vert-incr',
-    )),
-    'upperlegs.leg-valgus': ('upperlegs', 0.002, (None, None, 128), (
-        'l-leg-valgus-incr', 'r-leg-valgus-incr',
-    )),
-    'lowerlegs.measure-calf-circ': ('lowerlegs', 0.005, (16, -32, -64), (
-        'measure-calf-circ-incr',
-    )),
-    'lowerlegs.measure-lowerleg-height': ('lowerlegs', 0.002, (-32, -32, None), (
-        'measure-lowerleg-height-incr',
-    )),
-    'lowerlegs.mass': ('lowerlegs', 0.005, (32, -32, 64), (
-        'l-lowerleg-fat-incr', 'l-lowerleg-muscle-incr',
-        'measure-knee-circ-incr', 'r-lowerleg-fat-incr',
-        'r-lowerleg-muscle-incr',
-    )),
-    'lowerlegs.width-depth': ('lowerlegs', 0.003, (-64, -64, -64), (
-        'l-lowerleg-scale-depth-incr', 'l-lowerleg-scale-horiz-incr',
-        'r-lowerleg-scale-depth-incr', 'r-lowerleg-scale-horiz-incr',
-    )),
-    'lowerlegs.lowerleg-scale-vert': ('lowerlegs', 0.003, (-64, -64, None), (
-        'l-lowerleg-scale-vert-incr', 'r-lowerleg-scale-vert-incr',
-    )),
-    'feet.measure-ankle-circ': ('feet', 0.003, (-64, -64, -64), (
-        'measure-ankle-circ-incr',
-    )),
-    'feet.foot-scale': ('feet', 0.003, (64, -64, -64), (
-        'l-foot-scale-incr', 'r-foot-scale-incr',
-    )),
-    'feet.axes': ('feet', 0.002, (None, None, 128), (
-        'l-foot-scale-depth-incr', 'l-foot-scale-horiz-incr',
-        'l-foot-scale-vert-incr', 'r-foot-scale-depth-incr',
-        'r-foot-scale-horiz-incr', 'r-foot-scale-vert-incr',
-    )),
-    'feet.translations': ('feet', 0.001, (None, None, -128), (
-        'l-foot-trans-forward', 'l-foot-trans-out',
-        'r-foot-trans-forward', 'r-foot-trans-out',
-    )),
-    'upperarms.measure-upperarm-circ': ('upperarms', 0.005, (16, -32, -64), (
-        'measure-upperarm-circ-incr',
-    )),
-    'upperarms.measure-upperarm-length': ('upperarms', 0.002, (-32, -32, None), (
-        'measure-upperarm-length-incr',
-    )),
-    'upperarms.mass': ('upperarms', 0.005, (32, -32, 64), (
-        'l-upperarm-fat-incr', 'l-upperarm-muscle-incr',
-        'r-upperarm-fat-incr', 'r-upperarm-muscle-incr',
-    )),
-    'upperarms.width-depth': ('upperarms', 0.003, (-64, -64, -64), (
-        'l-upperarm-scale-depth-incr', 'l-upperarm-scale-horiz-incr',
-        'r-upperarm-scale-depth-incr', 'r-upperarm-scale-horiz-incr',
-    )),
-    'upperarms.upperarm-scale-vert': ('upperarms', 0.003, (-64, -64, None), (
-        'l-upperarm-scale-vert-incr', 'r-upperarm-scale-vert-incr',
-    )),
-    'upperarms.upperarm-shoulder-muscle': ('upperarms', 0.003, (None, None, 128), (
-        'l-upperarm-shoulder-muscle-incr', 'r-upperarm-shoulder-muscle-incr',
-    )),
-    'lowerarms.measure-lowerarm-length': ('lowerarms', 0.002, (-32, -32, None), (
-        'measure-lowerarm-length-incr',
-    )),
-    'lowerarms.mass': ('lowerarms', 0.005, (32, -32, 64), (
-        'l-lowerarm-fat-incr', 'l-lowerarm-muscle-incr',
-        'r-lowerarm-fat-incr', 'r-lowerarm-muscle-incr',
-    )),
-    'lowerarms.width-depth': ('lowerarms', 0.003, (-64, -64, -64), (
-        'l-lowerarm-scale-depth-incr', 'l-lowerarm-scale-horiz-incr',
-        'r-lowerarm-scale-depth-incr', 'r-lowerarm-scale-horiz-incr',
-    )),
-    'lowerarms.lowerarm-scale-vert': ('lowerarms', 0.003, (-64, -64, None), (
-        'l-lowerarm-scale-vert-incr', 'r-lowerarm-scale-vert-incr',
-    )),
-    'hands.measure-wrist-circ': ('hands', 0.003, (-64, -64, -64), (
-        'measure-wrist-circ-incr',
-    )),
-    'hands.hand-scale': ('hands', 0.003, (64, -64, -64), (
-        'l-hand-scale-incr', 'r-hand-scale-incr',
-    )),
+    # Each group becomes one Adam leaf. Separating gender lets P2 train
+    # this coefficient without silently reactivating the three others.
+    # Its anatomical effect stays global even during a partial surface fit.
+    'body.gender': ShapeGroup(
+        region='body',
+        learning_rate=0.003,
+        phases={
+            'P0': None,
+            'P1': PhaseRate(32),
+            'P2': PhaseRate(64),
+        },
+        anny_params=('gender',),
+    ),
+    'body.constitution': ShapeGroup(
+        region='body',
+        learning_rate=0.003,
+        phases={
+            'P0': None,
+            'P1': PhaseRate(32),
+            'P2': None,
+        },
+        anny_params=(
+            'muscle', 'proportions', 'weight',
+        ),
+    ),
+    # G0 sets the lateral frame for both limb chains. Keep these widths
+    # responsive in P1, when the whole body can constrain them together.
+    # In P2 use quarter rates so local contours can refine this frame.
+    # These groups share a schedule, not a coefficient or a gradient.
+    'trunk.shoulder-width': ShapeGroup(
+        region='trunk',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(16),
+            'P1': PhaseRate(32),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'measure-shoulder-dist-incr',
+        ),
+    ),
+    'trunk.hip-width': ShapeGroup(
+        region='trunk',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(16),
+            'P1': PhaseRate(32),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'hip-scale-horiz-incr',
+        ),
+    ),
+    'trunk.torso-width': ShapeGroup(
+        region='trunk',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(16),
+            'P1': PhaseRate(32),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'torso-scale-horiz-incr',
+        ),
+    ),
+    # These are anatomical axes in the reference body. A rotation can
+    # project anatomical depth onto the image plane. Preserve the existing
+    # depth rates and keep the thorax and pelvis independently tunable.
+    'trunk.torso-depth': ShapeGroup(
+        region='trunk',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(16),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'torso-scale-depth-incr',
+        ),
+    ),
+    'trunk.hip-depth': ShapeGroup(
+        region='trunk',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(16),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'hip-scale-depth-incr',
+        ),
+    ),
+    # A circumference changes width AND depth. Keep these controls out
+    # of the faster P1 width schedule, even at the hip and chest.
+    'trunk.circumferences': ShapeGroup(
+        region='trunk',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(16),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'measure-bust-circ-incr', 'measure-underbust-circ-incr',
+            'measure-waist-circ-incr', 'measure-hips-circ-incr',
+        ),
+    ),
+    # Torso height moves the origins of the arm chains. Retain the
+    # smaller structural steps and freeze this scale during P2.
+    'trunk.torso-height': ShapeGroup(
+        region='trunk',
+        learning_rate=0.002,
+        phases={
+            'P0': PhaseRate(32, multiplier=0.25),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': None,
+        },
+        anny_params=(
+            'torso-scale-vert-incr',
+        ),
+    ),
+    'trunk.proportions': ShapeGroup(
+        region='trunk',
+        learning_rate=0.002,
+        phases={
+            'P0': PhaseRate(64, multiplier=0.25),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': None,
+        },
+        anny_params=(
+            'hip-scale-vert-incr', 'hip-waist-up',
+            'measure-napetowaist-dist-incr', 'measure-waisttohip-dist-incr',
+        ),
+    ),
+    # Chest span and taper mainly change the lateral contour. They
+    # enter after the coarse width fit, with the original contour rates.
+    'trunk.chest-contour': ShapeGroup(
+        region='trunk',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(32),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': PhaseRate(64),
+        },
+        anny_params=(
+            'measure-frontchest-dist-incr', 'torso-vshape-incr',
+        ),
+    ),
+    'trunk.pelvic-contour': ShapeGroup(
+        region='trunk',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(32),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': PhaseRate(64),
+        },
+        anny_params=(
+            'buttocks-volume-incr', 'pelvis-tone-incr',
+        ),
+    ),
+    'trunk.abdominal-contour': ShapeGroup(
+        region='trunk',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(32),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': PhaseRate(64),
+        },
+        anny_params=(
+            'stomach-tone-incr',
+        ),
+    ),
+    'trunk.cupsize': ShapeGroup(
+        region='trunk',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(32),
+            'P1': PhaseRate(32),
+            'P2': PhaseRate(64),
+        },
+        anny_params=(
+            'cupsize',
+        ),
+    ),
+    'trunk.breast-details': ShapeGroup(
+        region='trunk',
+        learning_rate=0.003,
+        phases={
+            'P0': None,
+            'P1': None,
+            'P2': PhaseRate(128),
+        },
+        anny_params=(
+            'breast-dist-incr', 'breast-point-incr',
+            'breast-trans-up', 'breast-volume-vert-up',
+        ),
+    ),
+    'trunk.muscle-details': ShapeGroup(
+        region='trunk',
+        learning_rate=0.003,
+        phases={
+            'P0': None,
+            'P1': None,
+            'P2': PhaseRate(128),
+        },
+        anny_params=(
+            'torso-muscle-dorsi-incr', 'torso-muscle-pectoral-incr',
+        ),
+    ),
+    'trunk.firmness': ShapeGroup(
+        region='trunk',
+        learning_rate=0.003,
+        phases={
+            'P0': None,
+            'P1': PhaseRate(64),
+            'P2': PhaseRate(64),
+        },
+        anny_params=(
+            'firmness',
+        ),
+    ),
+    'trunk.navel': ShapeGroup(
+        region='trunk',
+        learning_rate=0.003,
+        phases={
+            'P0': None,
+            'P1': None,
+            'P2': PhaseRate(256),
+        },
+        anny_params=(
+            'stomach-navel-out', 'stomach-navel-up',
+        ),
+    ),
+    'trunk.translations': ShapeGroup(
+        region='trunk',
+        learning_rate=0.001,
+        phases={
+            'P0': None,
+            'P1': None,
+            'P2': PhaseRate(128, multiplier=0.25),
+        },
+        anny_params=(
+            'hip-trans-up', 'torso-trans-forward',
+        ),
+    ),
+    'head.measure-neck-height': ShapeGroup(
+        region='head',
+        learning_rate=0.002,
+        phases={
+            'P0': PhaseRate(64, multiplier=0.25),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': None,
+        },
+        anny_params=(
+            'measure-neck-height-incr',
+        ),
+    ),
+    'head.neck-scale-vert': ShapeGroup(
+        region='head',
+        learning_rate=0.003,
+        phases={
+            'P0': PhaseRate(64, multiplier=0.25),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': None,
+        },
+        anny_params=(
+            'neck-scale-vert-incr',
+        ),
+    ),
+    'head.measure-neck-circ': ShapeGroup(
+        region='head',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(32),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': PhaseRate(64),
+        },
+        anny_params=(
+            'measure-neck-circ-incr',
+        ),
+    ),
+    'head.neck-width-depth': ShapeGroup(
+        region='head',
+        learning_rate=0.003,
+        phases={
+            'P0': PhaseRate(64, multiplier=0.25),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'neck-back-scale-depth-incr', 'neck-scale-depth-incr',
+            'neck-scale-horiz-incr',
+        ),
+    ),
+    'head.translations': ShapeGroup(
+        region='head',
+        learning_rate=0.001,
+        phases={
+            'P0': None,
+            'P1': None,
+            'P2': PhaseRate(128, multiplier=0.25),
+        },
+        anny_params=(
+            'neck-trans-forward', 'neck-trans-up',
+        ),
+    ),
+    'upperlegs.measure-thigh-circ': ShapeGroup(
+        region='upperlegs',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(16),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'measure-thigh-circ-incr',
+        ),
+    ),
+    'upperlegs.measure-upperleg-height': ShapeGroup(
+        region='upperlegs',
+        learning_rate=0.002,
+        phases={
+            'P0': PhaseRate(32, multiplier=0.25),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': None,
+        },
+        anny_params=(
+            'measure-upperleg-height-incr',
+        ),
+    ),
+    'upperlegs.mass': ShapeGroup(
+        region='upperlegs',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(32),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': PhaseRate(64),
+        },
+        anny_params=(
+            'l-upperleg-fat-incr', 'l-upperleg-muscle-incr',
+            'r-upperleg-fat-incr', 'r-upperleg-muscle-incr',
+        ),
+    ),
+    # In Anny's reference pose the legs run vertically. Horizontal
+    # scale widens the leg. Vertical scale adjusts segment length.
+    # The separate measure-* length controls retain their own schedule.
+    'upperlegs.width': ShapeGroup(
+        region='upperlegs',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(16),
+            'P1': PhaseRate(32),
+            'P2': PhaseRate(64),
+        },
+        anny_params=(
+            'l-upperleg-scale-horiz-incr', 'r-upperleg-scale-horiz-incr',
+        ),
+    ),
+    'upperlegs.depth': ShapeGroup(
+        region='upperlegs',
+        learning_rate=0.003,
+        phases={
+            'P0': PhaseRate(64, multiplier=0.25),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'l-upperleg-scale-depth-incr', 'r-upperleg-scale-depth-incr',
+        ),
+    ),
+    'upperlegs.length': ShapeGroup(
+        region='upperlegs',
+        learning_rate=0.003,
+        phases={
+            'P0': PhaseRate(64, multiplier=0.25),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': None,
+        },
+        anny_params=(
+            'l-upperleg-scale-vert-incr', 'r-upperleg-scale-vert-incr',
+        ),
+    ),
+    'upperlegs.leg-valgus': ShapeGroup(
+        region='upperlegs',
+        learning_rate=0.002,
+        phases={
+            'P0': None,
+            'P1': None,
+            'P2': PhaseRate(128),
+        },
+        anny_params=(
+            'l-leg-valgus-incr', 'r-leg-valgus-incr',
+        ),
+    ),
+    'lowerlegs.measure-calf-circ': ShapeGroup(
+        region='lowerlegs',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(16),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'measure-calf-circ-incr',
+        ),
+    ),
+    'lowerlegs.measure-lowerleg-height': ShapeGroup(
+        region='lowerlegs',
+        learning_rate=0.002,
+        phases={
+            'P0': PhaseRate(32, multiplier=0.25),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': None,
+        },
+        anny_params=(
+            'measure-lowerleg-height-incr',
+        ),
+    ),
+    'lowerlegs.mass': ShapeGroup(
+        region='lowerlegs',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(32),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': PhaseRate(64),
+        },
+        anny_params=(
+            'l-lowerleg-fat-incr', 'l-lowerleg-muscle-incr',
+            'measure-knee-circ-incr', 'r-lowerleg-fat-incr',
+            'r-lowerleg-muscle-incr',
+        ),
+    ),
+    'lowerlegs.width': ShapeGroup(
+        region='lowerlegs',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(16),
+            'P1': PhaseRate(32),
+            'P2': PhaseRate(64),
+        },
+        anny_params=(
+            'l-lowerleg-scale-horiz-incr', 'r-lowerleg-scale-horiz-incr',
+        ),
+    ),
+    'lowerlegs.depth': ShapeGroup(
+        region='lowerlegs',
+        learning_rate=0.003,
+        phases={
+            'P0': PhaseRate(64, multiplier=0.25),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'l-lowerleg-scale-depth-incr', 'r-lowerleg-scale-depth-incr',
+        ),
+    ),
+    'lowerlegs.length': ShapeGroup(
+        region='lowerlegs',
+        learning_rate=0.003,
+        phases={
+            'P0': PhaseRate(64, multiplier=0.25),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': None,
+        },
+        anny_params=(
+            'l-lowerleg-scale-vert-incr', 'r-lowerleg-scale-vert-incr',
+        ),
+    ),
+    'feet.measure-ankle-circ': ShapeGroup(
+        region='feet',
+        learning_rate=0.003,
+        phases={
+            'P0': PhaseRate(64, multiplier=0.25),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'measure-ankle-circ-incr',
+        ),
+    ),
+    'feet.foot-scale': ShapeGroup(
+        region='feet',
+        learning_rate=0.003,
+        phases={
+            'P0': PhaseRate(64),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'l-foot-scale-incr', 'r-foot-scale-incr',
+        ),
+    ),
+    'feet.axes': ShapeGroup(
+        region='feet',
+        learning_rate=0.002,
+        phases={
+            'P0': None,
+            'P1': None,
+            'P2': PhaseRate(128),
+        },
+        anny_params=(
+            'l-foot-scale-depth-incr', 'l-foot-scale-horiz-incr',
+            'l-foot-scale-vert-incr', 'r-foot-scale-depth-incr',
+            'r-foot-scale-horiz-incr', 'r-foot-scale-vert-incr',
+        ),
+    ),
+    'feet.translations': ShapeGroup(
+        region='feet',
+        learning_rate=0.001,
+        phases={
+            'P0': None,
+            'P1': None,
+            'P2': PhaseRate(128, multiplier=0.25),
+        },
+        anny_params=(
+            'l-foot-trans-forward', 'l-foot-trans-out',
+            'r-foot-trans-forward', 'r-foot-trans-out',
+        ),
+    ),
+    'upperarms.measure-upperarm-circ': ShapeGroup(
+        region='upperarms',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(16),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'measure-upperarm-circ-incr',
+        ),
+    ),
+    'upperarms.measure-upperarm-length': ShapeGroup(
+        region='upperarms',
+        learning_rate=0.002,
+        phases={
+            'P0': PhaseRate(32, multiplier=0.25),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': None,
+        },
+        anny_params=(
+            'measure-upperarm-length-incr',
+        ),
+    ),
+    'upperarms.mass': ShapeGroup(
+        region='upperarms',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(32),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': PhaseRate(64),
+        },
+        anny_params=(
+            'l-upperarm-fat-incr', 'l-upperarm-muscle-incr',
+            'r-upperarm-fat-incr', 'r-upperarm-muscle-incr',
+        ),
+    ),
+    # The arm axes are reversed relative to the legs. Horizontal
+    # scale moves the elbow or wrist along the chain. Treating it as
+    # width would let P2 change reach while fitting limb thickness.
+    'upperarms.width': ShapeGroup(
+        region='upperarms',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(16),
+            'P1': PhaseRate(32),
+            'P2': PhaseRate(64),
+        },
+        anny_params=(
+            'l-upperarm-scale-vert-incr', 'r-upperarm-scale-vert-incr',
+        ),
+    ),
+    'upperarms.depth': ShapeGroup(
+        region='upperarms',
+        learning_rate=0.003,
+        phases={
+            'P0': PhaseRate(64, multiplier=0.25),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'l-upperarm-scale-depth-incr', 'r-upperarm-scale-depth-incr',
+        ),
+    ),
+    'upperarms.length': ShapeGroup(
+        region='upperarms',
+        learning_rate=0.003,
+        phases={
+            'P0': PhaseRate(64, multiplier=0.25),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': None,
+        },
+        anny_params=(
+            'l-upperarm-scale-horiz-incr', 'r-upperarm-scale-horiz-incr',
+        ),
+    ),
+    'upperarms.upperarm-shoulder-muscle': ShapeGroup(
+        region='upperarms',
+        learning_rate=0.003,
+        phases={
+            'P0': None,
+            'P1': None,
+            'P2': PhaseRate(128),
+        },
+        anny_params=(
+            'l-upperarm-shoulder-muscle-incr', 'r-upperarm-shoulder-muscle-incr',
+        ),
+    ),
+    'lowerarms.measure-lowerarm-length': ShapeGroup(
+        region='lowerarms',
+        learning_rate=0.002,
+        phases={
+            'P0': PhaseRate(32, multiplier=0.25),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': None,
+        },
+        anny_params=(
+            'measure-lowerarm-length-incr',
+        ),
+    ),
+    'lowerarms.mass': ShapeGroup(
+        region='lowerarms',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(32),
+            'P1': PhaseRate(32, multiplier=0.25),
+            'P2': PhaseRate(64),
+        },
+        anny_params=(
+            'l-lowerarm-fat-incr', 'l-lowerarm-muscle-incr',
+            'r-lowerarm-fat-incr', 'r-lowerarm-muscle-incr',
+        ),
+    ),
+    'lowerarms.width': ShapeGroup(
+        region='lowerarms',
+        learning_rate=0.005,
+        phases={
+            'P0': PhaseRate(16),
+            'P1': PhaseRate(32),
+            'P2': PhaseRate(64),
+        },
+        anny_params=(
+            'l-lowerarm-scale-vert-incr', 'r-lowerarm-scale-vert-incr',
+        ),
+    ),
+    'lowerarms.depth': ShapeGroup(
+        region='lowerarms',
+        learning_rate=0.003,
+        phases={
+            'P0': PhaseRate(64, multiplier=0.25),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'l-lowerarm-scale-depth-incr', 'r-lowerarm-scale-depth-incr',
+        ),
+    ),
+    'lowerarms.length': ShapeGroup(
+        region='lowerarms',
+        learning_rate=0.003,
+        phases={
+            'P0': PhaseRate(64, multiplier=0.25),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': None,
+        },
+        anny_params=(
+            'l-lowerarm-scale-horiz-incr', 'r-lowerarm-scale-horiz-incr',
+        ),
+    ),
+    'hands.measure-wrist-circ': ShapeGroup(
+        region='hands',
+        learning_rate=0.003,
+        phases={
+            'P0': PhaseRate(64, multiplier=0.25),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'measure-wrist-circ-incr',
+        ),
+    ),
+    'hands.hand-scale': ShapeGroup(
+        region='hands',
+        learning_rate=0.003,
+        phases={
+            'P0': PhaseRate(64),
+            'P1': PhaseRate(64, multiplier=0.25),
+            'P2': PhaseRate(64, multiplier=0.25),
+        },
+        anny_params=(
+            'l-hand-scale-incr', 'r-hand-scale-incr',
+        ),
+    ),
 }
 
 # Pose ownership describes which joint moves a segment. Skinning ownership
@@ -1849,6 +2514,9 @@ _SHAPE_GROUPS = {
 _POSE_GROUPS = {
     'root': ('trunk', .001),
     'spine': ('trunk', .001),
+    # These parents displace the shoulder pivot. The shoulders group
+    # below rotates each humerus around that pivot from G1 onwards.
+    'girdle': ('trunk', .001),
     'neck': ('head', .001),
     'hips': ('upperlegs', .003),
     'knees': ('lowerlegs', .003),
@@ -1869,6 +2537,7 @@ def _joint_group(name):
     for prefix, group in (
         ('spine', 'spine'), ('neck', 'neck'), ('upperleg01.', 'hips'),
         ('lowerleg01.', 'knees'), ('foot.', 'ankles'), ('toe', 'toes'),
+        ('clavicle.', 'girdle'), ('shoulder01.', 'girdle'),
         ('upperarm01.', 'shoulders'), ('lowerarm01.', 'elbows'),
         ('wrist.', 'wrists'), ('finger', 'fingers'),
     ):
@@ -1878,18 +2547,14 @@ def _joint_group(name):
     return None
 
 
-def _surface_rates(phase, region, resolution, scale, *, deform_pointmap=False):
-    """Resolve the schedule for a regional block or the whole-body P1 pass."""
+def _surface_rates(phase, region, resolution, scale):
+    """Resolve one anatomical owner. The special 'body' selects all owners."""
     rates = {}
-    if deform_pointmap and phase != 'P2':
-        rates['pointmap_scale'] = .003 * scale
-        rates['pointmap_translation'] = .001 * scale
-
-    for key, (owner, base, levels, _) in _SHAPE_GROUPS.items():
-        start = levels[int(phase[1])]
-        if (region in ('body', owner) and start is not None
-                and resolution >= abs(start)):
-            rates[key] = base * scale * (.25 if start < 0 else 1.)
+    for key, group in _SHAPE_GROUPS.items():
+        if region in ('body', group.region):
+            rate = group.rate(phase, resolution, scale)
+            if rate is not None:
+                rates[key] = rate
 
     for key, (owner, base) in _POSE_GROUPS.items():
         if region not in ('body', owner):
@@ -1904,15 +2569,40 @@ def _surface_rates(phase, region, resolution, scale, *, deform_pointmap=False):
     return rates
 
 
-def _stage_rates(phase, stage, resolution, scale, deform_pointmap):
-    """Reset decay at each resolution and retain every eligible ancestor."""
+def _stage_rates(phase, stage, resolution, scale):
+    """
+    Choose trainable parameter groups independently of the surface mask.
+
+    Parameters
+    ----------
+    phase : str
+        P0 fits structure, P1 fits the entire body, P2 refines details.
+    stage : int
+        Index in _STAGES for P0 and P2. P1 ignores this index.
+    resolution : int
+        Current voxel resolution. Each resolution starts a new sweep.
+    scale : float
+        User learning rate divided by the default reference rate.
+
+    Returns
+    -------
+    dict of str to float
+        Initial Adam rates for this stage. Omitted groups retain their
+        accepted values. A plateau restart can further reduce these rates.
+
+    Notes
+    -----
+    A group introduced at Gi receives the factor _STEP_DECAY ** (k - i)
+    at Gk. This changes update sizes without weighting the loss or pulling
+    coefficients back to their incoming values. Only the decay resets
+    when returning to G0 at a finer resolution.
+    """
     if phase == 'P1':
         return _surface_rates(
             phase=phase,
             region='body',
             resolution=resolution,
             scale=scale,
-            deform_pointmap=deform_pointmap
         )
 
     rates = {}
@@ -1922,19 +2612,23 @@ def _stage_rates(phase, stage, resolution, scale, deform_pointmap):
             rates.update(_surface_rates(
                 phase, region, resolution, scale * _STEP_DECAY ** (stage - index)))
 
-    # Observation parameters belong to the whole cloud, independent of anatomy.
-    if deform_pointmap and phase == 'P0':
-        rates.update(
-            pointmap_scale=.003 * scale,
-            pointmap_translation=.001 * scale
-        )
+    # In P2, wait for the torso AND proximal limbs before revisiting
+    # gender. G0 alone would let the trunk determine a whole-body change.
+    # Calling _surface_rates with 'body' would also unlock distal groups.
+    # Instead, request only this leaf and decay it like any G1 group.
+    gender_start = 1
+    if phase == 'P2' and stage >= gender_start:
+        factor = _STEP_DECAY ** (stage - gender_start)
+        rate = _SHAPE_GROUPS['body.gender'].rate(phase, resolution, scale * factor)
+        if rate is not None:
+            rates['body.gender'] = rate
 
     return rates
 
 
 def _containment(silhouette, depth, origin, camera, reference, extent):
     """
-    Prepare optional one-sided penalties once per aligned image.
+    Prepare both one-sided penalties once per aligned image.
 
     Parameters
     ----------
@@ -1952,13 +2646,10 @@ def _containment(silhouette, depth, origin, camera, reference, extent):
 
     Returns
     -------
-    callable or None
-        Evaluate XY and depth losses on all active vertices, including
-        hidden ones. Disabled terms cost no image sampling. Depth uses
-        the aligned observation before spatial subsampling.
+    callable
+        Evaluate both penalties on all active vertices, including hidden
+        ones. The full crop stays fixed across phases and voxel resolutions.
     """
-    if not (XY_CONTAINMENT or Z_CONTAINMENT):
-        return None
 
     mask = np.asarray(silhouette, dtype=bool)
 
@@ -1968,28 +2659,25 @@ def _containment(silhouette, depth, origin, camera, reference, extent):
     h, w = mask.shape
     offset = reference.new_tensor(origin)
     size = reference.new_tensor((w, h))
-    outside = observed = None
 
-    if XY_CONTAINMENT:
-        # A halo keeps the interpolation gradient defined even at pixel zero.
-        padded = np.pad(mask, 2, constant_values=False)
-        outside = reference.new_tensor(
-            distance_transform_edt(~padded)
-        )[None, None]
+    # A halo keeps the interpolation gradient defined even at pixel zero.
+    padded = np.pad(mask, 2, constant_values=False)
+    outside = reference.new_tensor(
+        distance_transform_edt(~padded)
+    )[None, None]
 
-    if Z_CONTAINMENT:
-        if np.shape(depth) != mask.shape:
-            raise ValueError('Depth and silhouette must use the same crop.')
-        valid = mask & np.isfinite(depth) & (depth > 0)
+    if np.shape(depth) != mask.shape:
+        raise ValueError('Depth and silhouette must use the same crop.')
+    valid = mask & np.isfinite(depth) & (depth > 0)
 
-        if not valid.any():
-            raise ValueError(
-                'Depth containment requires valid foreground depth.'
-            )
+    if not valid.any():
+        raise ValueError(
+            'Depth containment requires valid foreground depth.'
+        )
 
-        observed = reference.new_tensor(
-            np.stack((np.where(valid, depth, 0), valid))
-        )[None]
+    observed = reference.new_tensor(
+        np.stack((np.where(valid, depth, 0), valid))
+    )[None]
 
     def penalties(xyz, uv):
         # project_vertices marks points behind the camera with NaN.
@@ -2003,23 +2691,26 @@ def _containment(silhouette, depth, origin, camera, reference, extent):
             return torch.nn.functional.grid_sample(
                 image, grid, padding_mode='border', align_corners=False)[0, :, 0]
 
-        xy = z = xyz.new_zeros(())
-        if outside is not None:
-            # Border sampling alone would give a flat loss outside the crop.
-            edge = torch.minimum(pixels.clamp_min(-1), size)
-            distance = sample(outside, edge + 2, size +
-                              4)[0] + (pixels - edge).norm(dim=-1)
-            # Detach the pixel scale so reducing Z cannot cheaply shrink XY cost.
-            scale = xyz[:, 2].detach().abs() / (camera.fx * camera.fy) ** .5
-            excess = (distance - 1).relu() * scale / extent
-            xy = torch.where(valid_projection, excess.square(), 0.).mean()
-        if observed is not None:
-            value, support = sample(observed, pixels, size)
-            inside = ((pixels >= 0) & (pixels <= size - 1)).all(-1)
-            # Reject mixed foreground/background samples at occlusion edges.
-            usable = valid_projection & inside & (support >= .99999)
-            excess = (value - xyz[:, 2]) / extent - .003
-            z = torch.where(usable, excess.relu().square(), 0.).mean()
+        # XY penalizes projected spill beyond the silhouette. Vertices
+        # inside it pay nothing, even when far from the outline.
+        # Border sampling alone would give a flat loss outside the crop.
+        edge = torch.minimum(pixels.clamp_min(-1), size)
+        distance = sample(outside, edge + 2, size +
+                          4)[0] + (pixels - edge).norm(dim=-1)
+        # Detach the pixel scale so reducing Z cannot cheaply shrink XY cost.
+        scale = xyz[:, 2].detach().abs() / (camera.fx * camera.fy) ** .5
+        excess = (distance - 1).relu() * scale / extent
+        xy = torch.where(valid_projection, excess.square(), 0.).mean()
+
+        # Positive Z increases away from the camera. Only protrusions
+        # towards the camera pay a penalty. A hidden vertex behind the
+        # observed surface must remain free to move further back.
+        value, support = sample(observed, pixels, size)
+        inside = ((pixels >= 0) & (pixels <= size - 1)).all(-1)
+        # Reject mixed foreground/background samples at occlusion edges.
+        usable = valid_projection & inside & (support >= .99999)
+        excess = (value - xyz[:, 2]) / extent - .003
+        z = torch.where(usable, excess.relu().square(), 0.).mean()
         return xy, z
 
     return penalties
@@ -2055,10 +2746,10 @@ def _shape_parameters(labels, initial, n_phenotypes):
     slots = {}
     indices = {name: i for i, name in enumerate(labels)}
 
-    for group, (_, _, _, names) in _SHAPE_GROUPS.items():
+    for group, spec in _SHAPE_GROUPS.items():
         pairs = {}
 
-        for name in names:
+        for name in spec.anny_params:
             if name in indices:
                 key = name[2:] if name.startswith(('l-', 'r-')) else name
                 pairs.setdefault(key, []).append(name)
@@ -2127,7 +2818,7 @@ def _optimize_level(active, rates, evaluate, project, minimum, budget, patience,
     -------
     dict
         Update counts, stop reason and losses before and after rollback.
-        Select the lowest total loss including priors. Only loss plateaus trigger restarts. Lookahead coverage
+        Select the lowest total loss for this stage. Only loss plateaus trigger restarts. Lookahead coverage
         can shorten a level after the minimum number of updates.
     """
     params = list(active.values())
@@ -2213,8 +2904,7 @@ def _optimize_level(active, rates, evaluate, project, minimum, budget, patience,
             project()
 
     restore()
-    loss_keys = ('total', 'chamfer', 'shape', 'pose',
-                 'orientation', 'pointmap', 'xy', 'z')
+    loss_keys = ('total', 'chamfer', 'orientation', 'xy', 'z')
 
     return dict(
         **{k: retained[k] for k in (
@@ -2246,12 +2936,11 @@ def fit_body(
     max_iterations: int | None = None,
     patience: int | None = None,
     learning_rate: float = 0.01,
-    orientation_weight: float = .003,
+    orientation_weight: float = 0.,
     orientation_tolerance_deg: float = 10.,
-    silhouette: np.ndarray | None = None,
-    depth: np.ndarray | None = None,
+    silhouette: np.ndarray,
+    depth: np.ndarray,
     crop_origin: tuple[int, int] = (0, 0),
-    deform_pointmap: bool = False,
     show_progress: bool | None = None,
     diagnostics: list[dict] | None = None,
 ) -> AnnyBody:
@@ -2284,16 +2973,11 @@ def fit_body(
     learning_rate : float, optional
         Global rate reference. The default .01 preserves the table.
         Translation increments are relative to the point cloud extent.
-    silhouette, depth : np.ndarray, optional
-        Full-resolution crop mask for either containment switch and
-        aligned Z for Z_CONTAINMENT. Both switches default to False.
+    silhouette, depth : np.ndarray
+        Required full-resolution foreground mask and aligned camera Z
+        for the same crop. Both constrain every stage of every phase.
     crop_origin : tuple of int, optional
         Full-image coordinates of the top-left crop pixel.
-    deform_pointmap : bool, optional
-        By default keep aligned observations fixed and optimize the root
-        translation in XYZ. True restores XY-only placement and learns a
-        shared pointmap depth scale and offset during P0 and P1. The two
-        depth offsets are mutually exclusive to avoid an ambiguous fit.
     show_progress : bool or None, optional
         Display a tqdm bar for each pass. None detects interactive output.
         Each bar counts region-resolution levels, with the current Adam
@@ -2305,9 +2989,8 @@ def fit_body(
         translations are reported in mesh units. Elapsed seconds measure
         the optimizer loop, excluding the node and debug rendering.
     orientation_weight : float, optional
-        Weight of projected direction drift relative to normalized Chamfer.
-        The initial value is experimental. Zero skips the regressor and
-        restores the original objective.
+        Optional projected direction penalty. Zero skips the COCO
+        regressor entirely. Use .003 to re-enable the experimental term.
     orientation_tolerance_deg : float, optional
         Free angular deviation in [0, 180] degrees relative to the fitted
         skeleton. A separate nose offset term helps constrain head turns.
@@ -2323,8 +3006,10 @@ def fit_body(
     -----
     P0 and P2 expand from trunk to proximal, intermediate and distal
     segments at each resolution. Each expansion halves earlier rates.
-    P1 fits the entire body. The returned camera stores the accepted XYZ
-    placement. Observation corrections are reported only in diagnostics.
+    P1 fits the entire body. P2 holds the accepted gender at G0 and
+    refines it from G1 alongside local controls. Weight, muscle and
+    proportions stay at their P1 values. The camera stores the accepted XYZ
+    placement. The aligned pointmap stays fixed across all passes.
 
     Rebuild global visibility before masking each region. Match within
     27 cells and restore the minimum total loss at each level. Coverage
@@ -2332,17 +3017,14 @@ def fit_body(
     resolution it is diagnostic only. Missing observations at entry
     leave the incoming state unchanged. See anny_body_reconstruction.md.
 
-    Divide squared Chamfer distances by squared cloud extent to make the
-    regularization weights independent of length units. Weak quadratic
-    priors discourage excessive shape and joint changes. Bound non-root
+    The incoming skeleton initializes the search. Changing shape or pose
+    incurs no quadratic cost. The default objective adds normalized
+    Chamfer and both one-sided containment penalties. Bound non-root
     rotation-vector corrections to 0.6 radians around the initial values.
     This trust region is heuristic and does not enforce anatomical hinges.
     Monitor relative progress on the total objective within each level.
     A small average surface error can still hide large local errors.
     """
-    if deform_pointmap and Z_CONTAINMENT:
-        raise ValueError('Z containment requires a fixed aligned pointmap.')
-
     if not np.isfinite(orientation_weight) or orientation_weight < 0:
         raise ValueError('Expected a finite nonnegative orientation weight.')
 
@@ -2418,25 +3100,15 @@ def fit_body(
     order = torch.tensor([slots.get(k, 0) for k in bones], device=model.device)
     zero = r0.new_zeros((1, 3))
     groups.update(rotation_groups)
-    # Avoid two independent global Z offsets explaining the same residual.
-    shift = groups['translation'] = t0.new_zeros(2 if deform_pointmap else 3)
-    log_scale = groups['pointmap_scale'] = t0.new_zeros(())
-    depth_offset = groups['pointmap_translation'] = t0.new_zeros(())
-    # A single pivot makes every accepted correction transferable across
-    # levels despite their different sets of representative samples.
-    reference_z = tensor(float(np.median(pointmap_pyramid[-1].points[:, 2])))
-
-    def depth_transform():
-        return PointmapTransform(reference_z, log_scale.exp(), extent * depth_offset)
+    # Fit the root in XYZ against a fixed observation in camera space.
+    shift = groups['translation'] = torch.zeros_like(t0)
 
     def placement():
-        if deform_pointmap:
-            return torch.cat((t0[:2] + extent * shift, t0[2:]))
         return t0 + extent * shift
 
     base_pose = torch.eye(4, device=model.device,
                           dtype=model.dtype).repeat(1, len(bones), 1, 1)
-    # Capture the incoming fit_skeleton reference exactly once, before P0.
+    # Only an explicit opt-in captures the projected pose before P0.
     orientation = (
         _ProjectedOrientation(model, orientation_tolerance_deg)
         if orientation_weight
@@ -2450,7 +3122,12 @@ def fit_body(
         return dp, dc, dr
 
     def evaluate():
-        # Always include the cumulative corrections, including frozen ones.
+        # dp, dc and dr accumulate across all passes. Freezing a group
+        # keeps its last accepted correction in the forward pass. In
+        # particular, P2/G0 must not reset gender to its initial value.
+        # Global blend shapes can move vertices outside the current mask.
+        # Those vertices can occlude active ones but contribute no direct
+        # surface residual until their region joins the objective.
         dp, dc, dr = increments()
         pose = base_pose.clone()
         pose[0, :, :3, :3] = roma.rotvec_to_rotmat(r0 + dr)
@@ -2476,10 +3153,6 @@ def fit_body(
         if not len(front):
             return None
 
-        transform = depth_transform()
-        match = original_match.transformed(transform)\
-            if deform_pointmap \
-            else original_match
         selected, _ = match.select_surface(xyz, front_mask)
 
         surface_mask = selected & active_mask
@@ -2501,39 +3174,35 @@ def fit_body(
 
         geometry = geometry / extent ** 2
 
-        xy = z = geometry.new_zeros(())
-
-        if containment is not None:
-            xy, z = containment(xyz[active_mask], uv[active_mask])
+        # Chamfer compares the visible surface. Containment checks every
+        # vertex in the active regions, even those hidden by other limbs.
+        xy, z = containment(xyz[active_mask], uv[active_mask])
 
         with torch.no_grad():
-            evaluation = match
-
-            if next_match is not None:
-                evaluation = next_match.transformed(
-                    transform) if deform_pointmap else next_match
-
+            evaluation = next_match if next_match is not None else match
             coverage = evaluation.occupied(front).float().mean()
 
-        shape_prior = 1e-4 * (dp.square().sum() + dc.square().sum())
-        pose_prior = 1e-5 * (dr[:root].square().sum() +
-                             dr[root + 1:].square().sum())
         drift = geometry.new_zeros(())
 
         if orientation is not None:
             drift = orientation_weight * \
                 orientation(output, pivot, camera, translation)
 
-        # Weak priors favour the input observation. At a 2x stretch the
-        # scale penalty is about 4.8e-6. A 10% extent offset costs 1e-6.
-        pointmap_prior = 1e-5 * log_scale.square() + 1e-4 * depth_offset.square()
-        loss = (geometry + xy + z +
-                shape_prior + pose_prior + drift + pointmap_prior)
-        values = torch.stack((loss, geometry, shape_prior, pose_prior, drift,
-                              pointmap_prior, coverage, xy, z))
-        metrics = dict(zip(('total', 'chamfer', 'shape', 'pose', 'orientation',
-                            'pointmap', 'coverage', 'xy', 'z'),
-                           values.detach().tolist()))
+        # This scalar controls BOTH the gradient and checkpoint selection.
+        # Chamfer rewards contact. XY and Z only penalize excursions beyond
+        # the observed boundaries. The optional orientation term defaults
+        # to zero. Do not penalize dp, dc or dr here: their origin is an
+        # initialization, not an independent measurement of the subject.
+        # Bounds are enforced separately in project() after each update.
+        loss = geometry + xy + z + drift
+
+        values = torch.stack((loss, geometry, drift, coverage, xy, z))
+        metrics = dict(
+            zip(
+                ('total', 'chamfer', 'orientation', 'coverage', 'xy', 'z'),
+                values.detach().tolist()
+            )
+        )
         metrics['coverage'] = round(metrics['coverage'], 7)
         metrics['next_coverage'] = metrics['coverage'] if next_match else None
         metrics.update(
@@ -2560,11 +3229,6 @@ def fit_body(
         for key, param in active.items():
             if key in bounds:
                 param.clamp_(*bounds[key])
-            elif key == 'pointmap_scale':
-                # Experimental limits on cumulative depth correction.
-                param.clamp_(float(np.log(.5)), float(np.log(2.)))
-            elif key == 'pointmap_translation':
-                param.clamp_(-.15 / extent, .15 / extent)
             elif key in rotation_groups and key != 'root':
                 # Bound cumulative corrections around the initial skeleton
                 # to 0.6 rad (~34 degrees) per joint. This heuristic limits
@@ -2572,7 +3236,8 @@ def fit_body(
                 # model anatomical hinges or restrict global orientation.
                 norm = param.norm(dim=1, keepdim=True)
                 param.div_(
-                    (norm / _MAX_JOINT_ROTATION_CORRECTION).clamp_min(1.))
+                    (norm / _MAX_JOINT_ROTATION_CORRECTION).clamp_min(1.)
+                )
 
     masks = _region_masks(model)
 
@@ -2582,6 +3247,16 @@ def fit_body(
     grids = {level.resolution: LocalChamfer(
         level, t0) for level in pointmap_pyramid}
 
+    # 1. PHASE LOOP — P0, then P1, then P2 (see _PASSES).
+    # All three use the same optimizer loop below. _stage_rates selects
+    # the trainable groups, while _PASSES sets the grid and stopping rules.
+    #
+    # P0 | Structure: expand from the trunk to the extremities, adjusting
+    #      placement, joint rotations and regional dimensions.
+    # P1 | Constitution: use the whole body at each level so global
+    #      phenotypes respond to evidence from all regions together.
+    # P2 | Detail: repeat the anatomical sweep with finer controls.
+    #      Gender can change again from G1, once proximal limbs contribute.
     for phase, resolutions, tolerances, minimum, cap, window in _PASSES:
         levels = [level for level in pointmap_pyramid
                   if resolutions[0] <= level.resolution
@@ -2590,6 +3265,8 @@ def fit_body(
         if not levels:
             continue
 
+        # P1 jumps directly to the full mask. Its final stage index
+        # selects all vertices, while _stage_rates uses the P1 rates.
         stages = (len(_STAGES) - 1,) if phase == 'P1' else range(len(_STAGES))
 
         with tqdm(total=len(stages) * len(levels), desc=f'Anny {phase}',
@@ -2611,10 +3288,18 @@ def fit_body(
                     f'{label} res={res} step={step}/{budget} best={best:.3g}'
                 )
 
+            # 2. RESOLUTION LOOP — complete the sweep before refining.
+            # Reset only the region mask. The accepted pose, shape and
+            # placement are the starting point for the next grid.
             for index, level in enumerate(levels):
                 res = level.resolution
                 active_mask = torch.zeros_like(masks['trunk'])
 
+                # 3. ANATOMICAL LOOP — P0 and P2 accumulate evidence.
+                # G0 trunk -> G1 add head, upper arms and thighs ->
+                # G2 add forearms and lower legs -> G3 use every vertex.
+                # Earlier regions remain in the loss as their rates decay.
+                # P1 runs just once per resolution, labelled "global".
                 for stage in stages:
                     full = stage == len(_STAGES) - 1
                     region = 'body' if full else f'G{stage}'
@@ -2636,7 +3321,7 @@ def fit_body(
                         if size <= res
                     )
                     rates = _stage_rates(
-                        phase, stage, res, learning_rate / .01, deform_pointmap
+                        phase, stage, res, learning_rate / .01
                     )
                     active = {k: v for k, v in groups.items() if k in rates}
 
@@ -2644,10 +3329,14 @@ def fit_body(
                         progress.update()
                         continue
 
+                    # active_mask determines which vertices supply evidence.
+                    # active determines which parameters can respond to it.
+                    # A trained gender can affect the complete mesh even
+                    # though G1 only measures the cumulative G0 + G1 surface.
                     for key, param in groups.items():
                         param.requires_grad_(key in active)
 
-                    original_match = grids[res]
+                    match = grids[res]
 
                     if diagnostics is not None:
                         start = {k: v.detach().clone()
@@ -2684,28 +3373,24 @@ def fit_body(
                                 delta['translation'] *= float(extent)
 
                             # Report the restored solution, never the last rejected step.
-                            accepted = depth_transform()
-                            if 'pointmap_translation' in delta:
-                                delta['pointmap_translation'] *= float(extent)
-                                delta['pointmap_scale'] = abs(
-                                    accepted.depth_scale.item() - start['pointmap_scale'].exp().item())
+                            # Deltas below describe this stage only. Also
+                            # record absolute phenotypes so a zero delta
+                            # can be distinguished from a neutral value.
+                            accepted = expand()
                             dp, dc = (
-                                expand() - before).split((len(p0), len(c0)))
+                                accepted - before).split((len(p0), len(c0)))
+                            values = (p0 + accepted[:len(p0)]).tolist()
                             diagnostics.append({
                                 **report, 'phase': phase, 'resolution': int(res),
                                 'stage': label,
-                                'xy_containment': XY_CONTAINMENT, 'z_containment': Z_CONTAINMENT,
                                 'next_resolution': (int(following_level.resolution)
                                                     if following_level is not None else None),
-                                'deform_pointmap': deform_pointmap,
                                 'root_translation': placement().tolist(),
-                                'pointmap_scale': accepted.depth_scale.item(),
-                                'pointmap_translation': accepted.depth_translation.item(),
-                                'pointmap_reference_z': reference_z.item(),
-                                'voxel_depth': float(level.cell_size) * accepted.depth_scale.item(),
+                                'voxel_depth': float(level.cell_size),
                                 'samples': len(level.points), 'tolerance': tolerances[column],
                                 'learning_rates': {k: rates[k] for k in active},
                                 'max_abs_delta': delta,
+                                'phenotype_values': dict(zip(phenotypes, values)),
                                 'phenotype_delta': dict(zip(phenotypes, dp.tolist())),
                                 'local_delta': {k: v for k, v in zip(changes, dc.tolist()) if v},
                             })
@@ -2713,10 +3398,6 @@ def fit_body(
     with torch.no_grad():
         dp, dc, dr = increments()
         translation = placement().tolist()
-
-        if deform_pointmap:
-            # Preserve the input depth exactly across the float32 round trip.
-            translation[2] = camera.translation[2]
 
     return AnnyBody(
         AnnyAnthropometry(

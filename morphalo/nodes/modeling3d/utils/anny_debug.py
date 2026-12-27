@@ -9,7 +9,6 @@ from PIL import Image, ImageDraw
 import torch
 
 from .anny_body_fitting import project_vertices
-from .local_chamfer import PointmapTransform
 from .anny_render import render_mesh, shade_surface
 
 
@@ -111,8 +110,7 @@ def _overlay(rgb, render, depth):
 
 @torch.no_grad()
 def save_source_debug(directory: Path, prefix, rgb, bbox, landmarks, pointmap,
-                      mask, initial, fitted, model, alignment, preliminary_uv,
-                      surface_level):
+                      mask, initial, fitted, model, alignment, preliminary_uv):
     """
     Save seventeen full-frame images before averaging and channel corrections.
 
@@ -131,10 +129,6 @@ def save_source_debug(directory: Path, prefix, rgb, bbox, landmarks, pointmap,
     alignment, preliminary_uv : SurfaceAlignment, np.ndarray
         Pre-fit registration and original landmark-camera projection.
         The input pointmap is still in its native units.
-    surface_level : dict
-        Last accepted surface-level record. Apply its depth correction
-        after alignment, about the same pivot as the optimizer. The shaded
-        field retains source pixel indexing. Overlays use reprojection.
 
     Returns
     -------
@@ -264,23 +258,13 @@ def save_source_debug(directory: Path, prefix, rgb, bbox, landmarks, pointmap,
     side_render = render_mesh(side, project(side), faces, shape)[0]
     save('fitted_side', side_render)
 
-    # Reuse the optimizer's Cartesian correction on the dense observation.
-    # No extra translation belongs in the camera or the exported body.
-    field = torch.as_tensor(pointmap * alignment.scale, dtype=torch.float32)
-    correction = PointmapTransform(
-        field.new_tensor(surface_level['pointmap_reference_z']),
-        field.new_tensor(surface_level['pointmap_scale']),
-        field.new_tensor(surface_level['pointmap_translation']),
-    )
-    corrected = correction.transform_points(field).numpy()
-    samples = corrected[valid]
-    save('fitted_alignment_front', overlay_samples(render, samples))
-    save('fitted_alignment_side', overlay_samples(side_render, rotate(samples)))
-
-    save('fitted_alignment_45', oblique_overlay(xyz, samples))
+    # Keep the samples and rotation pivot identical in both sets of views.
+    save('fitted_alignment_front', overlay_samples(render, observed))
+    save('fitted_alignment_side', overlay_samples(side_render, rotate(observed)))
+    save('fitted_alignment_45', oblique_overlay(xyz, observed))
 
     canvas = np.zeros_like(rgb)
-    canvas[y1:y2, x1:x2] = _pointmap_views(corrected, valid)[1]
+    canvas[y1:y2, x1:x2] = _pointmap_views(pointmap * alignment.scale, valid)[1]
     save('fitted_pointmap_shaded', canvas)
 
     return paths

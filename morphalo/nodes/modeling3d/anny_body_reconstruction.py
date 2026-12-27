@@ -23,7 +23,8 @@ from morphalo.nodes.modeling3d.utils.anny_body_fitting import (
     calibrate_raw_skeleton, estimate_initial_camera, estimate_initial_pose,
     estimate_pointmap_camera, fit_body, prepare_raw_skeleton, project_vertices)
 from morphalo.nodes.modeling3d.utils.anny_model import AnnyAnthropometry, AnnyBody
-from morphalo.nodes.modeling3d.utils.anny_skeleton_fitting import fit_skeleton
+from morphalo.nodes.modeling3d.utils.anny_skeleton_fitting import (
+    fit_skeleton, refine_skeleton_depth)
 from morphalo.nodes.modeling3d.utils.pointmap_pyramid import (
     build_pointmap_pyramid, sample_pointmap)
 from morphalo.nodes.modeling3d.utils.voxel_visibility import (
@@ -470,12 +471,11 @@ def _reconstruct_body(
     """
     # The analytic pose seeds the differentiable fit. Only the resulting
     # body and calibrated camera are passed to surface optimization.
+    regressor = get_anny_keypoints_regressor(
+        device=str(model.device), dtype=model.dtype,
+    )
     initial_body = fit_skeleton(
-        model,
-        get_anny_keypoints_regressor(
-            device=str(model.device),
-            dtype=model.dtype
-        ),
+        model, regressor,
         initial_body,
         landmarks,
         bbox=bbox,
@@ -514,6 +514,21 @@ def _reconstruct_body(
             & (pointmap[..., 2] > 0)
         )
         pointmap = pointmap * alignment.scale
+
+    # Only now do the measured depths share the rig's distance units.
+    # Preserve the registration projection for the alignment-region debug.
+    initial_body = refine_skeleton_depth(
+        model, regressor, initial_body, landmarks, bbox=bbox,
+        depth=pointmap[..., 2], mask=subject_mask,
+        diagnostics=debug_view['skeleton'] if debug_view is not None else None,
+    )
+    camera = initial_body.camera
+
+    # Rebuild both the visibility grid and the debug mesh from the pose
+    # actually passed to fit_body, including the accepted root translation.
+    with torch.no_grad():
+        output = model(**initial_body.to_model_kwargs(model))
+        root = output['bone_poses'][0, model.bone_labels.index('root'), :3, 3]
         xyz, uv = project_vertices(output['vertices'][0], root, camera)
         depth = xyz[:, 2]
 
@@ -583,8 +598,7 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
     in turquoise on the aligned mannequin before optimization.
     The final overlays use the same aligned pointmap at 0, 45 and 90
     degrees. Each debug.source_views.surface_levels entry reports the
-    accepted root translation and the observation transform, which is
-    the identity when the pointmap stays fixed.
+    accepted XYZ root translation and the geometric loss components.
     The fitted render, both overlays and the rotated side view precede
     averaging and user changes. No debug images are produced by default.
 
@@ -659,11 +673,13 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
         )
 
         debug_views = []
+
         if cfg.save_debug:
             debug_dir = out_path.with_name(out_path.stem + '_debug')
             debug_dir.mkdir(parents=True, exist_ok=True)
 
         fitted_bodies = []
+
         for index, path in enumerate(paths, start=1):
             image = load_init_image(
                 path,
@@ -683,6 +699,14 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 landmarks,
                 calibration,
             )
+
+            # # Experimental fixed gender for morphological fitting.
+            # initial_anthropometry = initial_anthropometry.modified(
+            #     phenotypes={
+            #         'gender': {'set': 0.0},
+            #     },
+            # )
+
 
             # Rebuild the unposed skeleton after adjusting its proportions.
             # Both local bone axes and joint positions may have changed.
@@ -771,7 +795,6 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                     initial=debug_view['initial'],
                     alignment=debug_view['alignment'],
                     preliminary_uv=debug_view['preliminary_uv'],
-                    surface_level=debug_view['surface_levels'][-1],
                     fitted=fitted_bodies[-1],
                     model=anny_model,
                 )

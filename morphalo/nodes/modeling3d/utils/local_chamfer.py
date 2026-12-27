@@ -1,8 +1,5 @@
 """Mesh-to-observation matching against one sparse pointmap level."""
 
-from copy import copy
-from dataclasses import dataclass
-
 import torch
 
 from .pointmap_pyramid import PointmapLevel
@@ -17,47 +14,6 @@ from .pointmap_pyramid import PointmapLevel
 # Normalize the combined loss to preserve its approximate magnitude
 # relative to the other fitting penalties as this weight changes.
 REVERSE_CHAMFER_WEIGHT = 1.0
-
-
-@dataclass(frozen=True)
-class PointmapTransform:
-    """
-    Apply a global affine correction to camera-space depth only.
-
-    Parameters
-    ----------
-    reference_z : torch.Tensor
-        Fixed scalar pivot in aligned mesh units, shared across levels.
-    depth_scale : torch.Tensor
-        Positive scalar multiplying depth differences about the pivot.
-    depth_translation : torch.Tensor
-        Signed offset in mesh units. Positive values move observations
-        away from the camera. XY are preserved in metric space, so the
-        perspective projection can move slightly.
-
-    Notes
-    -----
-    Apply once to the original aligned observation at each evaluation.
-    The same map acts on the grid origin. Since the cell depth scales
-    by the same positive factor, point-to-cell membership is invariant.
-    """
-
-    reference_z: torch.Tensor
-    depth_scale: torch.Tensor
-    depth_translation: torch.Tensor
-
-    def transform_points(self, points: torch.Tensor) -> torch.Tensor:
-        """Map an XYZ origin or an array of shape (..., 3) without mutation."""
-        x, y, z = points.unbind(-1)
-
-        # Write as a residual so the identity is exact even in float32.
-        dz = (self.depth_scale - 1.) * (z - self.reference_z)
-
-        return torch.stack((x, y, z + dz + self.depth_translation), dim=-1)
-
-    def transform_cell_size(self, side: torch.Tensor) -> torch.Tensor:
-        """Convert the original scalar side to physical XYZ cell dimensions."""
-        return torch.stack((side, side, side * self.depth_scale))
 
 
 class LocalChamfer:
@@ -95,22 +51,6 @@ class LocalChamfer:
         self.keys = self._pack(cells)
         axis = torch.arange(-1, 2, device=reference.device)
         self.neighbours = torch.cartesian_prod(axis, axis, axis)
-
-    def transformed(self, transform: PointmapTransform) -> 'LocalChamfer':
-        """
-        Return a temporary metric view of this original sparse index.
-
-        Keys, cell offsets and neighbour displacements are immutable and
-        shared. Always start from the original index to avoid composing
-        successive Adam updates. Keep the transformed samples attached to
-        autograd for both Chamfer directions. Only the discrete lookup
-        and selection operations run without gradients.
-        """
-        view = copy(self)
-        view.points = transform.transform_points(self.points)
-        view.origin = transform.transform_points(self.origin)
-        view.side = transform.transform_cell_size(self.side)
-        return view
 
     def _pack(self, cells: torch.Tensor) -> torch.Tensor:
         """Map valid XYZ cell coordinates to sorted integer keys."""
