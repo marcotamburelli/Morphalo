@@ -88,7 +88,7 @@ def estimate_visibility_grid(
     Returns
     -------
     VisibilityGrid
-        Reuse this grid while recomputing visibility at each fitting step.
+        Reuse this grid when refreshing visibility between fitting phases.
 
     Notes
     -----
@@ -157,10 +157,10 @@ def select_visible_vertices(
 
     Notes
     -----
-    Recompute this discrete mask for every new pose or camera. Apply it
-    outside no_grad to the original floating-point coordinates for the
-    depth loss. Gradients flow through those coordinates while membership
-    remains fixed for the current backward pass.
+    The mask describes the supplied pose and camera. The surface fitter
+    deliberately reuses these identities until the next phase. Index
+    the current floating-point coordinates outside no_grad so gradients
+    still flow through the moving vertices.
 
     A voxel can contain several visible samples and some hidden samples.
     Empty foreground cells can expose points behind a sparsely sampled

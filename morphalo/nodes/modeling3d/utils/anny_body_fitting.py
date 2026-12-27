@@ -1623,6 +1623,12 @@ _REGIONS = {
 }
 
 _STEP_DECAY = .5
+# Containment penalties are stronger than surface attraction.
+# XY is considered more reliable than monocular depth estimation.
+# Both penalties vanish inside their respective tolerance margins.
+XY_CONTAINMENT_WEIGHT = 5.0
+Z_CONTAINMENT_WEIGHT = 2.5
+
 _STAGES = (
     ('trunk',),
     ('head', 'upperarms', 'upperlegs'),
@@ -1645,8 +1651,8 @@ def _region_masks(model):
     Returns
     -------
     dict of str to torch.Tensor
-        Boolean masks on the rig device. Recompute visibility separately
-        for each pose. A modifier may move vertices outside its loss mask.
+        Boolean masks on the rig device. Ownership is independent of
+        phase visibility. A modifier may move vertices outside its loss mask.
     """
     weights = model.vertex_bone_weights
     cached = _MASK_CACHE.get(model)
@@ -1734,7 +1740,9 @@ class PhaseRate:
         if type(self.min_resolution) is not int or self.min_resolution <= 0:
             raise ValueError('min_resolution must be a positive integer.')
         if not np.isfinite(self.multiplier) or self.multiplier <= 0:
-            raise ValueError('multiplier must be finite and positive. Use None to freeze a phase.')
+            raise ValueError(
+                'multiplier must be finite and positive. Use None to freeze a phase.'
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1783,7 +1791,9 @@ class ShapeGroup:
             if rule is not None and not isinstance(rule, PhaseRate):
                 raise TypeError(f'Expected PhaseRate or None for {phase}.')
         if not self.anny_params or len(set(self.anny_params)) != len(self.anny_params):
-            raise ValueError('Each group requires distinct Anny parameter labels.')
+            raise ValueError(
+                'Each group requires distinct Anny parameter labels.'
+            )
 
     def rate(self, phase: str, resolution: int, scale: float = 1.0) -> float | None:
         """Resolve the initial Adam rate for an eligible anatomical group.
@@ -2619,7 +2629,11 @@ def _stage_rates(phase, stage, resolution, scale):
     gender_start = 1
     if phase == 'P2' and stage >= gender_start:
         factor = _STEP_DECAY ** (stage - gender_start)
-        rate = _SHAPE_GROUPS['body.gender'].rate(phase, resolution, scale * factor)
+        rate = _SHAPE_GROUPS['body.gender'].rate(
+            phase=phase,
+            resolution=resolution,
+            scale=scale * factor
+        )
         if rate is not None:
             rates['body.gender'] = rate
 
@@ -2957,7 +2971,7 @@ def fit_body(
         The camera intrinsics remain fixed. No external landmarks enter the loss.
     visibility_grid : VisibilityGrid
         Full-frame grid estimated once from the initial projection.
-        Visible vertex membership is recomputed at every evaluation.
+        Recompute the front layer once at entry to each nonempty phase.
     pointmap_pyramid : tuple of PointmapLevel
         Nonempty coarse-to-fine levels from build_pointmap_pyramid.
         Samples must already use the camera axes, origin and mesh units.
@@ -3011,7 +3025,13 @@ def fit_body(
     proportions stay at their P1 values. The camera stores the accepted XYZ
     placement. The aligned pointmap stays fixed across all passes.
 
-    Rebuild global visibility before masking each region. Match within
+    Freeze the full-body front layer and its supplementary vertex IDs
+    for each pass. Use the finest grid of that pass for the initial
+    expansion so coarse voxels cannot admit a thick layer of hidden
+    vertices for the entire sweep. Regional stages intersect this fixed
+    set with their cumulative skinning masks. A newly exposed vertex
+    can enter the front layer only at the next pass. Recompute vertex
+    positions and nearest neighbours at every evaluation. Match within
     27 cells and restore the minimum total loss at each level. Coverage
     at the next resolution can advance the pass early. At the final
     resolution it is diagnostic only. Missing observations at entry
@@ -3121,13 +3141,11 @@ def fit_body(
                        ).index_select(0, order)
         return dp, dc, dr
 
-    def evaluate():
+    def project_body():
+        """Project the current body for phase selection or a differentiable update."""
         # dp, dc and dr accumulate across all passes. Freezing a group
         # keeps its last accepted correction in the forward pass. In
         # particular, P2/G0 must not reset gender to its initial value.
-        # Global blend shapes can move vertices outside the current mask.
-        # Those vertices can occlude active ones but contribute no direct
-        # surface residual until their region joins the objective.
         dp, dc, dr = increments()
         pose = base_pose.clone()
         pose[0, :, :3, :3] = roma.rotvec_to_rotmat(r0 + dr)
@@ -3144,20 +3162,37 @@ def fit_body(
             camera,
             translation=translation,
         )
-        visible = select_visible_vertices(uv, xyz[:, 2], visibility_grid)
-        # Visibility always belongs to the whole body. Restrict additional
-        # vertices after cell expansion as well, including at limb contacts.
-        front_mask = visible & active_mask
-        front = xyz[front_mask]
 
+        return xyz, uv, output, pivot, translation
+
+    @torch.no_grad()
+    def phase_surface(selection_grid):
+        """Select vertex identities once using the incoming accepted body.
+
+        Occlusion is global. Even a hand outside the current anatomical
+        stage can hide the trunk. Only boolean masks survive this call.
+        Never cache projected coordinates or the model's autograd graph.
+        """
+        xyz, uv, _, _, _ = project_body()
+        visible = select_visible_vertices(uv, xyz[:, 2], visibility_grid)
+
+        if not visible.any():
+            return visible, visible
+
+        selected, _ = selection_grid.select_surface(xyz, visible)
+
+        return visible, selected
+
+    def evaluate():
+        # Rebuild the mesh and correspondences, keeping vertex identities
+        # stable. A tiny depth update must not swap the reverse Chamfer
+        # fallback candidates halfway through a checkpoint comparison.
+        xyz, uv, output, pivot, translation = project_body()
+        front = xyz[front_mask]
         if not len(front):
             return None
 
-        selected, _ = match.select_surface(xyz, front_mask)
-
-        surface_mask = selected & active_mask
         surface = xyz[surface_mask]
-
         if full:
             geometry = match(
                 surface,
@@ -3174,7 +3209,7 @@ def fit_body(
 
         geometry = geometry / extent ** 2
 
-        # Chamfer compares the visible surface. Containment checks every
+        # Chamfer uses the phase selection. Containment checks every
         # vertex in the active regions, even those hidden by other limbs.
         xy, z = containment(xyz[active_mask], uv[active_mask])
 
@@ -3194,7 +3229,12 @@ def fit_body(
         # to zero. Do not penalize dp, dc or dr here: their origin is an
         # initialization, not an independent measurement of the subject.
         # Bounds are enforced separately in project() after each update.
-        loss = geometry + xy + z + drift
+        loss = (
+            geometry
+            + XY_CONTAINMENT_WEIGHT * xy
+            + Z_CONTAINMENT_WEIGHT * z
+            + drift
+        )
 
         values = torch.stack((loss, geometry, drift, coverage, xy, z))
         metrics = dict(
@@ -3265,6 +3305,14 @@ def fit_body(
         if not levels:
             continue
 
+        # Refresh after the previous phase has restored its best body.
+        # Use the finest available grid in THIS pass for supplementary
+        # vertices. Using the first grid (often 16) could keep posterior
+        # thigh vertices in the loss even after the search grid refines.
+        # The matching grid below still changes at every resolution.
+        selection_resolution = levels[-1].resolution
+        visible, selected = phase_surface(grids[selection_resolution])
+
         # P1 jumps directly to the full mask. Its final stage index
         # selects all vertices, while _stage_rates uses the P1 rates.
         stages = (len(_STAGES) - 1,) if phase == 'P1' else range(len(_STAGES))
@@ -3310,6 +3358,12 @@ def fit_body(
                     else:
                         for name in _STAGES[stage]:
                             active_mask |= masks[name]
+
+                    # G0-G3 expose cumulative subsets of the same two masks.
+                    # No new z-buffer at a stage boundary, restart or level.
+                    # Local matches may still disappear outside the 27 cells.
+                    front_mask = visible & active_mask
+                    surface_mask = selected & active_mask
 
                     # Coverage can advance only a completed anatomical sweep.
                     following_level = levels[index + 1] \
@@ -3383,6 +3437,7 @@ def fit_body(
                             diagnostics.append({
                                 **report, 'phase': phase, 'resolution': int(res),
                                 'stage': label,
+                                'selection_resolution': int(selection_resolution),
                                 'next_resolution': (int(following_level.resolution)
                                                     if following_level is not None else None),
                                 'root_translation': placement().tolist(),

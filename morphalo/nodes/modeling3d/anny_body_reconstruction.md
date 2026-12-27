@@ -109,8 +109,8 @@ The inspected Anny rig has 13,718 vertices, of which 8,589 have multiple bone in
 
 ## Surface selection and objective
 
-1. Evaluate the complete posed mesh and recompute global visibility at every step. A hand behind the torso must remain occluded even during the hand fit.
-2. Restrict front vertices to the active union. Add vertices from the same union sharing a voxel with a locally supported front vertex. Adjacent voxels supply candidates for matching.
+1. At entry to each nonempty pass (P0, P1, P2), compute one full-body z-buffer from the accepted incoming mesh. Inactive limbs can occlude the trunk. Expand the front layer once with vertices sharing a voxel with a supported front vertex, using the finest available grid in this pass. A coarse selection grid could keep hidden surfaces in the fit across all finer levels. Record this grid as `selection_resolution`.
+2. Keep both sets of vertex IDs through all resolutions, stages and retries of the pass. Intersect each set with the cumulative anatomical mask. Recompute positions and projections with gradients at every step. The fixed front layer stabilizes reverse fallback during small updates. It can become stale after a large pose change. Newly exposed vertices outside both sets must wait for the next pass to participate in Chamfer. Containment still sees every active vertex.
 3. For each selected vertex, choose the closest observation among its own voxel and 26 neighbors. Partial stages omit unsupported vertices. G3 and P1 search the entire observation for unmatched vertices. Recompute indices without gradients and differentiate through the selected coordinates.
 4. Compute separate directional means over supported rows. The reverse direction uses the same local pairs. For whole-body fallback only front vertices can attract unmatched observations.
 
@@ -118,10 +118,10 @@ The inspected Anny rig has 13,718 vertices, of which 8,589 have multiple bone in
 
 ### Loss and containment
 
-Combine mean squared forward and reverse distances F and R as `2 * (F + w * R) / (1 + w)` and divide by squared cloud extent. `REVERSE_CHAMFER_WEIGHT` sets w. Zero skips the reverse search and one gives the symmetric sum. Add both containment terms with unit weight.
+Combine mean squared forward and reverse distances F and R as `2 * (F + w * R) / (1 + w)` and divide by squared cloud extent. `REVERSE_CHAMFER_WEIGHT` sets w. Zero skips the reverse search and one gives the symmetric sum. Weight the raw diagnostic terms using XY_CONTAINMENT_WEIGHT and Z_CONTAINMENT_WEIGHT. With the current defaults and orientation disabled:
 
 ```text
-total = chamfer + xy + z
+total = chamfer + 5.0 * xy + 2.5 * z
 ```
 
 The skeletal fit supplies an initial configuration. Surface fitting assigns no cost to the magnitude of the cumulative anthropometric or rotation increments. This allows measurements such as hip width to depart from inaccurate skeletal estimates. Anny coefficient bounds and the 0.6 radian bound on each non-root rotation correction still apply. The earlier landmark and depth fits retain their own regularization.
@@ -145,7 +145,7 @@ For whole-body stages (G3 and P1), use the following procedure.
 
 1. Evaluate the incoming state as step zero. Save all active parameters
    whenever total loss decreases.
-2. Count visible vertices whose cells contain observations on the next
+2. Count phase-front vertices whose current cells contain observations on the next
    grid. After the minimum update count, advance early if the retained
    checkpoint reaches 90% coverage. At the final resolution, current-grid
    coverage is diagnostic only.
@@ -153,7 +153,7 @@ For whole-body stages (G3 and P1), use the following procedure.
    rates, up to three retries within the same budget. Small improvements
    accumulate towards the relative threshold for resetting patience.
 4. Restore the best state on exit. Each level starts a fresh comparison
-   because samples, visibility and search neighborhoods can change.
+   because samples and search neighborhoods can change even with fixed vertex IDs.
 
 ### Progress display
 

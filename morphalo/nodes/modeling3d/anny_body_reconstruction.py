@@ -700,14 +700,6 @@ class AnnyBodyReconstruction(CudaPostRunMixin, NodeRef):
                 calibration,
             )
 
-            # # Experimental fixed gender for morphological fitting.
-            # initial_anthropometry = initial_anthropometry.modified(
-            #     phenotypes={
-            #         'gender': {'set': 0.0},
-            #     },
-            # )
-
-
             # Rebuild the unposed skeleton after adjusting its proportions.
             # Both local bone axes and joint positions may have changed.
             with torch.no_grad():

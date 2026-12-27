@@ -88,6 +88,16 @@ def test_body_refinement_on_translated_surface(monkeypatch, axis):
     records = []
     # Keep both constraints satisfied so only the translated cloud
     # supplies a gradient in this test. Camera Z is positive.
+    # Track actual z-buffer and expansion calls across all 31 stages.
+    # A pass must refresh both masks exactly once, even when P0 and P1
+    # happen to end on grids with the same resolution.
+    from unittest.mock import Mock
+
+    visibility = Mock(wraps=fitting.select_visible_vertices)
+    monkeypatch.setattr(fitting, 'select_visible_vertices', visibility)
+    expansion = Mock(side_effect=LocalChamfer.select_surface)
+    monkeypatch.setattr(LocalChamfer, 'select_surface',
+                        lambda self, xyz, front: expansion(self, xyz, front))
     fitted = fit_body(model, body, grid, pyramid, diagnostics=records, max_iterations=2,
                       silhouette=np.ones((640, 640), dtype=bool),
                       depth=np.full((640, 640), .1, dtype=np.float32),
@@ -96,6 +106,14 @@ def test_body_refinement_on_translated_surface(monkeypatch, axis):
         assert any(f'Anny {phase}' in line and f'{count}/{count}' in line
                    for line in stream.getvalue().splitlines())
     assert 'G1 res=16 step=0/2' in stream.getvalue()
+    assert visibility.call_count == expansion.call_count == 3
+    for phase, finest in [('P0', 128), ('P1', 128), ('P2', 256)]:
+        rows = [r for r in records if r['phase'] == phase]
+        assert {r['selection_resolution'] for r in rows} == {finest}
+        for stage in {r['stage'] for r in rows}:
+            counts = {(r['visible_vertices'], r['supplementary_vertices'])
+                      for r in rows if r['stage'] == stage}
+            assert len(counts) == 1
     assert len(records) == 31
     assert [r['phase'] for r in records] == ['P0'] * 16 + ['P1'] * 3 + ['P2'] * 12
     assert records[0]['region'] == 'G0'
